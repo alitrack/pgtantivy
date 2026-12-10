@@ -122,7 +122,7 @@ Requires: PostgreSQL **17 or 19**, pgrx **0.20**, tantivy 0.24, jieba-rs 0.7.
 
 ## Status
 
-**Drift detection** (snapshot staleness, research #2026111601 "漂移检测" line) — the index is a snapshot: after a build or incremental write, heap DML is not re-indexed (documented MVP contract; on the AM path `aminsert` is a no-op, so a `CREATE INDEX` is a one-shot build), so staleness is *made visible* instead of silently wrong.
+**Drift detection** (snapshot staleness, research #2026111601 "漂移检测" line) — the *function/trigger* sidecar is a snapshot: rows written after `pgtantivy_create` are only indexed when your trigger calls `pgtantivy_add`, so staleness is *made visible* instead of silently wrong. The AM path (`CREATE INDEX ... USING pgtantivy`) no longer has that gap — `aminsert`/`ambulkdelete` keep it current, so `pgtantivy_drift_check` there only reports how far the cluster's WAL has moved since the last write.
 
 ```sql
 SELECT pgtantivy_drift_check('docs_idx');  -- f right after build; t once WAL advances
@@ -189,6 +189,8 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 - `CREATE INDEX ... USING pgtantivy (body) WITH (text_column, id_column, language)` builds a tantivy sidecar in one statement
 - `WHERE body @@@ '查询'` plans as **Bitmap Index Scan** over the sidecar (BM25 matching, no heap recheck)
 - Manual + automatic segment merging (`pgtantivy.merge_threshold`, default 8, 0=off)
+- Two caps that fail loudly instead of silently: `pgtantivy.max_scan_rows` (a
+  `@@@` scan) and `pgtantivy.max_pending_rows` (one transaction's write buffer)
 - Trigger-based live sync + incremental writes, persistence, snippets, GUCs
 
 > **Index freshness — how DML reaches the sidecar.**
@@ -223,8 +225,11 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 >   keeps documents whose ctids are dead (hidden by the heap fetch until REINDEX
 >   or TID reuse). Rebuild after a failed bulk load.
 > - **Per-transaction memory.** The queue holds every queued row's text until
->   commit, so a single transaction inserting millions of rows holds all of it
->   in memory; there is no cap or spill yet. Load in batches if that matters.
+>   commit, so a huge single transaction would hold all of it in memory.
+>   `pgtantivy.max_pending_rows` (default 500,000, `0` = unlimited) turns that
+>   into an explicit `ERROR` — never a silent drop — and the aborted
+>   transaction leaves neither heap rows nor documents. Commit in batches, raise
+>   the GUC, or build the index after the load.
 >
 > | You want | Use |
 > |---|---|

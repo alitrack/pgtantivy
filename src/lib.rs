@@ -45,6 +45,13 @@ static MERGE_THRESHOLD_GUC: GucSetting<i32> = GucSetting::<i32>::new(8);
 // dropping rows from the result.
 static MAX_SCAN_ROWS_GUC: GucSetting<i32> = GucSetting::<i32>::new(0);
 
+// GUC pgtantivy.max_pending_rows: how many rows one transaction may buffer
+// before the flush at commit. The buffer holds each row's text, so a huge
+// single transaction would otherwise grow without bound. Exceeding the cap
+// is an explicit ERROR (never a silent truncation): an unindexed committed
+// row is exactly the failure this AM exists to prevent. 0 = unlimited.
+static MAX_PENDING_ROWS_GUC: GucSetting<i32> = GucSetting::<i32>::new(500_000);
+
 /// Current cap for a single `@@@` scan; 0 means unlimited.
 pub fn max_scan_rows() -> i32 {
     MAX_SCAN_ROWS_GUC.get()
@@ -75,6 +82,16 @@ pub unsafe extern "C-unwind" fn _PG_init() {
         &MERGE_THRESHOLD_GUC,
         0,
         1024,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pgtantivy.max_pending_rows",
+        c"Maximum rows one transaction may buffer for the index flush",
+        c"aminsert buffers each row's text until commit. A transaction that buffers more than this many rows raises an ERROR (0 = unlimited). Commit in batches, raise this, or build the index after the bulk load.",
+        &MAX_PENDING_ROWS_GUC,
+        0,
+        i32::MAX,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -1318,10 +1335,30 @@ fn ensure_loaded(relname: &str) {
     }
 }
 
+/// Refuse to buffer past `pgtantivy.max_pending_rows`.
+///
+/// Called with the buffer lock already released: `error!` longjmps out of the
+/// transaction and Rust destructors do not run across a longjmp, so holding a
+/// `MutexGuard` here would leave the buffer poisoned for the next transaction.
+fn check_pending_cap(len: usize) {
+    let cap = MAX_PENDING_ROWS_GUC.get();
+    if cap > 0 && len > cap as usize {
+        error!(
+            "pgtantivy: this transaction has buffered {len} rows, over \
+             pgtantivy.max_pending_rows = {cap}. Commit in batches, raise the \
+             GUC, or build the index after the bulk load (CREATE INDEX/REINDEX) \
+             — rows are never silently dropped from the index."
+        );
+    }
+}
+
 /// Queue one heap row for the PRE_COMMIT flush (called from `aminsert`).
 pub(crate) fn queue_am_insert(relname: &str, ctid: u64, id: Option<i64>, text: &str) {
     ensure_loaded(relname);
-    {
+    // Arm *before* anything can error: the cap check below may raise, and the
+    // ABORT hook is what drains a buffer that never reached a commit.
+    arm_xact_callbacks();
+    let len = {
         let mut g = match pending_ops().lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -1332,13 +1369,15 @@ pub(crate) fn queue_am_insert(relname: &str, ctid: u64, id: Option<i64>, text: &
             id,
             text: text.to_string(),
         });
-    }
-    arm_xact_callbacks();
+        g.len()
+    };
+    check_pending_cap(len);
 }
 
 /// Queue one dead ctid for removal (called from `ambulkdelete`).
 pub(crate) fn queue_am_delete(relname: &str, ctid: u64) {
     ensure_loaded(relname);
+    arm_xact_callbacks();
     {
         let mut g = match pending_ops().lock() {
             Ok(g) => g,
@@ -1349,7 +1388,6 @@ pub(crate) fn queue_am_delete(relname: &str, ctid: u64) {
             ctid,
         });
     }
-    arm_xact_callbacks();
 }
 
 /// Flush all buffered ops: called exactly once per transaction at PRE_COMMIT.
@@ -1548,7 +1586,11 @@ fn pgtantivy_sync_trigger<'a>(
         }
         _ => {}
     }
+    let len = guard.len();
     drop(guard);
+    // The same cap as the AM path: a trigger-driven bulk load must not grow
+    // this buffer without bound either.
+    check_pending_cap(len);
     // Same per-transaction arming as the AM path (one registration per
     // transaction, not one per row: a 1,000-row statement used to append
     // 1,000 copies of the same closure).
