@@ -216,6 +216,15 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 > - **TID reuse.** `xs_recheck = false`, so a stale document whose TID slot was
 >   reused can match a row that never contained the term. VACUUM now removes
 >   dead ctids, which shrinks that window without closing it.
+> - **Partial commit across indexes.** The flush commits one sidecar per index
+>   in turn. If a transaction writes two pgtantivy-indexed tables and a later
+>   group fails, the earlier sidecar is already committed and cannot be rolled
+>   back — the transaction aborts, the heap is clean, and the earlier index
+>   keeps documents whose ctids are dead (hidden by the heap fetch until REINDEX
+>   or TID reuse). Rebuild after a failed bulk load.
+> - **Per-transaction memory.** The queue holds every queued row's text until
+>   commit, so a single transaction inserting millions of rows holds all of it
+>   in memory; there is no cap or spill yet. Load in batches if that matters.
 >
 > | You want | Use |
 > |---|---|
