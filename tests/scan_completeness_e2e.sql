@@ -46,5 +46,35 @@ RESET pgtantivy.max_scan_rows;
 -- 3) after the error the connection is usable and the default is restored.
 SELECT count(*) AS still_15000 FROM scan_big WHERE body @@@ '压测语料';
 
+-- 4) tie stress: 25,000 rows with *identical* text means identical BM25 scores.
+--    A ranked top-k cannot paginate a tie reliably (two calls with different
+--    limits may disagree about which tied doc is in the top-N), so this asserts
+--    that the predicate path asks for the match set, not for a ranking.
+DROP TABLE IF EXISTS scan_ties;
+CREATE TABLE scan_ties (id BIGINT, body TEXT);
+INSERT INTO scan_ties SELECT g, '同分语料' FROM generate_series(1, 25000) g;
+CREATE INDEX scan_ties_fts ON scan_ties USING pgtantivy (body)
+  WITH (text_column='body', id_column='id', language='chinese');
+SELECT count(*) AS ties_25000 FROM scan_ties WHERE body @@@ '同分语料';
+DROP INDEX scan_ties_fts;
+DROP TABLE scan_ties;
+
+-- 5) Characterisation, not a completeness claim: this AM is built once and does
+--    not consume later INSERTs (`aminsert` returns false; incremental sync is
+--    the pgtantivy_create + trigger path, and drift is reported by
+--    pgtantivy_drift_check). So a multi-segment tie group cannot be produced
+--    through the AM at all — the scan keeps answering from the build-time
+--    snapshot while the heap has grown.
+DROP TABLE IF EXISTS scan_seg;
+CREATE TABLE scan_seg (id BIGINT, body TEXT);
+INSERT INTO scan_seg SELECT g, '分段同分语料' FROM generate_series(1, 10000) g;
+CREATE INDEX scan_seg_fts ON scan_seg USING pgtantivy (body)
+  WITH (text_column='body', id_column='id', language='chinese');
+INSERT INTO scan_seg SELECT g, '分段同分语料' FROM generate_series(10001, 30000) g;
+SELECT count(*) AS segmented_heap_30000 FROM scan_seg;
+SELECT count(*) AS segmented_scan_10000 FROM scan_seg WHERE body @@@ '分段同分语料';
+DROP INDEX scan_seg_fts;
+DROP TABLE scan_seg;
+
 DROP INDEX scan_big_fts;
 DROP TABLE scan_big;
