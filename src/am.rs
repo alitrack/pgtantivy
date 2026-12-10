@@ -517,11 +517,21 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
 }
 // ── scan callbacks (bitmap path) ─────────────────────────────────────────
 
-/// Scan-private state: materialized (ctid, score) cursor.
+/// Scan-private state: the query to page through, plus materialized hits.
 struct AmScanState {
     hits: Vec<(u64, f32)>,
     pos: usize,
+    /// Relation whose sidecar answers this scan.
+    relname: String,
+    /// Sanitized query text; empty means "nothing to fetch".
+    query: String,
+    /// How many hits have already been handed to the bitmap.
+    fetched: usize,
 }
+
+/// Hits per fetch. Paging keeps the transient `Vec` bounded no matter how
+/// many rows match, while the bitmap itself still receives every TID.
+const SCAN_PAGE: usize = 10_000;
 
 /// Extract the @@@ query string from the first scan key.
 unsafe fn query_from_scankeys(scan: pg_sys::IndexScanDesc) -> Option<String> {
@@ -564,18 +574,20 @@ unsafe extern "C-unwind" fn amrescan(
     if !keys.is_null() {
         sd.keyData = keys;
     }
-    let hits = match query_from_scankeys(scan) {
-        Some(q) => {
-            let relname =
-                std::ffi::CStr::from_ptr((*(*sd.indexRelation).rd_rel).relname.data.as_ptr())
-                    .to_string_lossy()
-                    .into_owned();
-            let r = run_query(&relname, &q, 10_000);
-            r.unwrap_or_default()
-        }
-        None => vec![],
-    };
-    sd.opaque = Box::into_raw(Box::new(AmScanState { hits, pos: 0 })) as *mut _;
+    let relname =
+        std::ffi::CStr::from_ptr((*(*sd.indexRelation).rd_rel).relname.data.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+    // Fetch lazily in amgetbitmap: the predicate path must see *every* match,
+    // so the number of rows is unknown until the pages run out.
+    let query = query_from_scankeys(scan).unwrap_or_default();
+    sd.opaque = Box::into_raw(Box::new(AmScanState {
+        hits: Vec::new(),
+        pos: 0,
+        relname,
+        query,
+        fetched: 0,
+    })) as *mut _;
     sd.xs_recheck = false;
 }
 
@@ -587,32 +599,69 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     }
 }
 
+#[pg_guard]
 unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut pg_sys::TIDBitmap) -> i64 {
     let sd = &mut *scan;
     if sd.opaque.is_null() {
         return 0;
     }
     let state = &mut *(sd.opaque as *mut AmScanState);
-    let n = state.hits.len();
-    if n == 0 {
+    if state.query.is_empty() {
         return 0;
     }
-    let mut tids: Vec<pg_sys::ItemPointerData> = Vec::with_capacity(n);
-    for (ctid, _score) in &state.hits {
-        tids.push(pg_sys::ItemPointerData {
-            ip_blkid: pg_sys::BlockIdData {
-                bi_hi: ((ctid >> 48) & 0xffff) as u16,
-                bi_lo: ((ctid >> 32) & 0xffff) as u16,
-            },
-            ip_posid: (ctid & 0xffff) as u16,
-        });
+    let cap = crate::max_scan_rows();
+    let mut total: i64 = 0;
+    loop {
+        let (page, consumed) = match run_query_page(&state.relname, &state.query, state.fetched, SCAN_PAGE) {
+            Some(p) => p,
+            None => panic!(
+                "pgtantivy: scan on \"{}\" failed to read its index; the query returned no usable results",
+                state.relname
+            ),
+        };
+        if consumed == 0 {
+            break;
+        }
+        let n = page.len();
+        let mut tids: Vec<pg_sys::ItemPointerData> = Vec::with_capacity(n);
+        for (ctid, _score) in &page {
+            tids.push(pg_sys::ItemPointerData {
+                ip_blkid: pg_sys::BlockIdData {
+                    bi_hi: ((ctid >> 48) & 0xffff) as u16,
+                    bi_lo: ((ctid >> 32) & 0xffff) as u16,
+                },
+                ip_posid: (ctid & 0xffff) as u16,
+            });
+        }
+        pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), n as i32, false);
+        total += n as i64;
+        // Advance by raw rank consumed, not by survivors (see run_query_page).
+        state.fetched += consumed;
+        // A GUC bound turns "too many matches" into an explicit error instead of
+        // silently dropping rows from the predicate result.
+        if cap > 0 && total > cap as i64 {
+            panic!(
+                "pgtantivy: scan matched more than pgtantivy.max_scan_rows = {} rows; narrow the query or raise the setting (0 = unlimited)",
+                cap
+            );
+        }
+        if consumed < SCAN_PAGE {
+            break;
+        }
     }
-    pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), n as i32, false);
-    n as i64
+    total
 }
 
-/// Run a sanitized BM25 query on the named sidecar, returning (ctid, score).
-unsafe fn run_query(relname: &str, query: &str, limit: usize) -> Option<Vec<(u64, f32)>> {
+/// Run a sanitized BM25 query on the named sidecar, returning one page of
+/// `(ctid, score)` ordered by score. `offset` is how many hits to skip, which
+/// is what lets the bitmap path walk the full result set without materializing
+/// it in memory.
+unsafe fn run_query_page(
+    relname: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Option<(Vec<(u64, f32)>, usize)> {
     if registry().lock().ok()?.contains_key(relname) {
         // already loaded in this backend
     } else {
@@ -655,13 +704,21 @@ unsafe fn run_query(relname: &str, query: &str, limit: usize) -> Option<Vec<(u64
     let mut parser = QueryParser::for_index(&idx.index, vec![idx.body]);
     parser.set_conjunction_by_default();
     let parsed = parser.parse_query(&sanitize(&nfc(query))).ok()?;
-    let top = searcher.search(&parsed, &TopDocs::with_limit(limit)).ok()?;
-    let mut out = Vec::with_capacity(top.len());
-    for (score, addr) in top {
+    let top = searcher
+        .search(&parsed, &TopDocs::with_limit(offset.saturating_add(limit)))
+        .ok()?;
+    let mut out = Vec::with_capacity(limit.min(top.len()));
+    let mut consumed = 0usize;
+    for (score, addr) in top.into_iter().skip(offset) {
+        consumed += 1;
         let d: tantivy::TantivyDocument = searcher.doc(addr).ok()?;
         if let Some(c) = d.get_first(ctid_field).and_then(|v| v.as_u64()) {
             out.push((c, score));
         }
     }
-    Some(out)
+    // The caller must advance by *raw rank consumed*, not by how many results
+    // survived: a doc without a ctid shrinks the page without advancing rank,
+    // and using the surviving count would both drop the tail and re-emit the
+    // overlapping window on the next call.
+    Some((out, consumed))
 }

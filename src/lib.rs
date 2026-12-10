@@ -38,6 +38,18 @@ static INDEX_DIR_GUC: GucSetting<Option<CString>> =
 // pgtantivy_merge). Default 8.
 static MERGE_THRESHOLD_GUC: GucSetting<i32> = GucSetting::<i32>::new(8);
 
+// GUC pgtantivy.max_scan_rows: hard cap on how many rows one @@@ scan may
+// return. A predicate scan must answer with *every* matching TID, so the
+// default 0 means "unlimited" (correct, possibly slow). A positive value
+// turns a very large match set into an explicit ERROR instead of silently
+// dropping rows from the result.
+static MAX_SCAN_ROWS_GUC: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Current cap for a single `@@@` scan; 0 means unlimited.
+pub fn max_scan_rows() -> i32 {
+    MAX_SCAN_ROWS_GUC.get()
+}
+
 #[allow(non_snake_case)]
 #[no_mangle]
 #[pg_guard]
@@ -58,6 +70,16 @@ pub unsafe extern "C-unwind" fn _PG_init() {
         &MERGE_THRESHOLD_GUC,
         0,
         1024,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pgtantivy.max_scan_rows",
+        c"Maximum rows one @@@ scan may return before raising an error",
+        c"A predicate scan must return every matching row, so 0 (default) means unlimited. A positive value raises an ERROR once the match set exceeds it, instead of silently truncating the result.",
+        &MAX_SCAN_ROWS_GUC,
+        0,
+        i32::MAX,
         GucContext::Userset,
         GucFlags::default(),
     );
