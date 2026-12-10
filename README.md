@@ -189,40 +189,52 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 - `CREATE INDEX ... USING pgtantivy (body) WITH (text_column, id_column, language)` builds a tantivy sidecar in one statement
 - `WHERE body @@@ '查询'` plans as **Bitmap Index Scan** over the sidecar (BM25 matching, no heap recheck)
 - Manual + automatic segment merging (`pgtantivy.merge_threshold`, default 8, 0=off)
-- Trigger-based live sync + incremental writes (function/trigger path; the AM path itself is a snapshot), persistence, snippets, GUCs
+- Trigger-based live sync + incremental writes, persistence, snippets, GUCs
 
-> **Index freshness — read this before relying on `CREATE INDEX`.**
-> The access-method path builds a **snapshot**: its `aminsert` is a no-op and
-> `ambulkdelete`/`amvacuumcleanup` are no-ops as well, so heap DML after the
-> build never reaches the sidecar.
-> New rows are simply invisible to `@@@` (measured: heap 30,000 rows, `@@@` scan
-> 10,000 — the build size, no error, no warning), whereas deleted rows are only
-> filtered out later by the heap fetch — the index still lists their TIDs. Pick
-> the path that matches your needs:
+> **Index freshness — how DML reaches the sidecar.**
+> `CREATE INDEX ... USING pgtantivy` builds a snapshot and then **keeps up with
+> the table**: `aminsert` buffers each inserted row and writes the buffer as one
+> tantivy commit at `PRE_COMMIT` (an `ABORT` throws the buffer away, so a
+> rolled-back row never becomes searchable), and `ambulkdelete` drops the ctids
+> VACUUM reports dead. A wrinkle worth knowing: a row inserted in the *current*
+> transaction is not yet visible to `@@@` in that same transaction — the flush
+> happens at commit.
+>
+> Each AM document is keyed by its **ctid**, read back from the heap with
+> `SnapshotSelf` (no MVCC snapshot can see a row inserted by the very command
+> asking). If a flush fails in a way that would leave a committed row
+> unindexed, the transaction is aborted rather than warned about — a heap row
+> with no index entry is unsearchable, which is the failure this AM exists to
+> prevent.
+>
+> Two residual costs, not hidden:
+>
+> - **Crash window.** The sidecar commits before the WAL commit record, so a
+>   crash can leave documents for a transaction the heap rolled back. `@@@`
+>   filters them at heap fetch, but a recycled TID could turn one into a wrong
+>   row — `REINDEX` after recovery is the contract (unchanged).
+> - **TID reuse.** `xs_recheck = false`, so a stale document whose TID slot was
+>   reused can match a row that never contained the term. VACUUM now removes
+>   dead ctids, which shrinks that window without closing it.
 >
 > | You want | Use |
 > |---|---|
-> | A live index kept in sync with the table | `pgtantivy_create` + the sync trigger (`pgtantivy_add` on write) |
-> | A fast read-only snapshot (bulk load once, query many) | `CREATE INDEX ... USING pgtantivy` + `REINDEX` when the heap changes |
-> | To *notice* staleness rather than prevent it | `pgtantivy_drift_check` (a WAL-anchor signal, never blocks the scan) |
+> | A live index on a table | `CREATE INDEX ... USING pgtantivy` (this AM) |
+> | A live named sidecar driven by your own trigger | `pgtantivy_create` + `pgtantivy_sync_trigger` |
+> | To *notice* drift rather than prevent it | `pgtantivy_drift_check` (a WAL-anchor signal, never blocks the scan) |
 >
-> These are **different index objects with separate sidecars**: the trigger path
-> maintains a named index (the one you pass to `pgtantivy_add` /
-> `pgtantivy_search`), while `CREATE INDEX ... USING pgtantivy` owns the sidecar
-> behind the `@@@` scan. Switching paths means creating the other index — there
-> is no flag that makes this one live.
+> The function path and the AM path are **different index objects with separate
+> sidecars** — the trigger maintains the one you pass to `pgtantivy_add`, the AM
+> owns the one behind `@@@`; there is no flag that makes one drive the other.
+> The regression suite covers all of this in
+> `tests/transactional_insert_e2e.sql` (commit / rollback / multi-statement /
+> **savepoint** / update / delete+vacuum) and `tests/scan_completeness_e2e.sql`
+> step 5 (multi-segment tie).
 >
-> `aminsert` is snapshot-only today because a correct one has to be transactional
-> (an aborted insert must not leave a document behind), which needs pending-list
-> and WAL integration rather than a bare `add_document`. The regression suite
-> records the current behaviour as `tests/scan_completeness_e2e.sql` step 5.
->
-> One more consequence, and it can produce a *wrong row* rather than a missing
-> one: the bitmap path is built with `xs_recheck = false`, so the index condition
-> is never re-evaluated on the fetched tuple. If a deleted document's TID slot is
-> later reused by an unrelated row, that row can be returned as a match for a term
-> it does not contain. Rebuild (`REINDEX`) after heavy churn, or use the trigger
-> path, whose sidecar is kept in step with the table.
+> Savepoints are honoured too: the pending buffer records the subtransaction's
+> starting length, so `ROLLBACK TO SAVEPOINT` truncates the rows it buffered
+> (verified against the sidecar's stored doc count — a query cannot see the
+> difference, because the heap fetch hides documents whose ctid is dead).
 
 v0.2.0 — persistence, incremental writes, trigger sync, snippets, GUCs.
 v0.1.0 — initial prototype.

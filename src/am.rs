@@ -4,7 +4,10 @@
 //! - ambuild: full-table scan of the indexed relation, building a tantivy
 //!   sidecar index named after the index relation (via relname), with
 //!   reloptions text_column / id_column / language.
-//! - ambulkdelete/amvacuumcleanup: no-op (sidecar lifetime = index lifetime).
+//! - aminsert: buffers the row and writes it at PRE_COMMIT (ABORT discards), so
+//!   a table-backed index keeps up with its table without a trigger.
+//! - ambulkdelete: asks VACUUM's callback which ctids are dead and removes
+//!   them; amvacuumcleanup stays a no-op.
 //! - scan callbacks: minimal, error if used (planner integration is the next
 //!   phase; searches go through pgtantivy_load + pgtantivy_search).
 //!
@@ -471,20 +474,143 @@ unsafe extern "C-unwind" fn ambuild(
     result
 }
 
-/// MVP contract: the index is a snapshot taken at CREATE INDEX / REINDEX time.
-/// Inserts are accepted (returning false = "not indexed here") so DML on the
-/// table is never blocked; run REINDEX to refresh, or use the trigger-based
-/// sync (pgtantivy_sync_trigger) for live updates on a sidecar name.
+/// Pack a heap TID into the u64 stored in the sidecar (same layout as ambuild:
+/// block hi/lo in the high 32 bits, offset in the low 16).
+fn ctid_pack(tid: pg_sys::ItemPointerData) -> u64 {
+    ((tid.ip_blkid.bi_hi as u64) << 48)
+        | ((tid.ip_blkid.bi_lo as u64) << 32)
+        | (tid.ip_posid as u64)
+}
+
+fn ctid_unpack(v: u64) -> pg_sys::ItemPointerData {
+    pg_sys::ItemPointerData {
+        ip_blkid: pg_sys::BlockIdData {
+            bi_hi: ((v >> 48) & 0xffff) as u16,
+            bi_lo: ((v >> 32) & 0xffff) as u16,
+        },
+        ip_posid: (v & 0xffff) as u16,
+    }
+}
+
+/// Resolve a column name to an attnum on this relation (1-based), or None.
+unsafe fn attnum_of(rel: pg_sys::Relation, name: &str) -> Option<i32> {
+    let tupdesc = (*rel).rd_att;
+    let natts = (*tupdesc).natts as i32;
+    for i in 0..natts {
+        let attr = tupdesc_attr(tupdesc, i);
+        let this = std::ffi::CStr::from_ptr(attr.attname.data.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        if this == name {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Read (id, text) for a heap row by TID. The indexed text is *not* taken from
+/// `values[]`: ambuild builds the sidecar from the reloption columns, so taking
+/// the text from the index key list would make incremental docs disagree with
+/// build-time docs if the two ever differ.
+unsafe fn read_row(
+    heap_rel: pg_sys::Relation,
+    index_rel: pg_sys::Relation,
+    tid: &pg_sys::ItemPointerData,
+) -> Option<(Option<i64>, String)> {
+    let (text_col, id_col, _) = read_reloptions(index_rel);
+    let text_attn = attnum_of(heap_rel, &text_col.unwrap_or_else(|| "body".into()))?;
+    let id_attn = attnum_of(heap_rel, &id_col.unwrap_or_else(|| "id".into()));
+    let slot = pg_sys::table_slot_create(heap_rel, std::ptr::null_mut());
+    if slot.is_null() {
+        return None;
+    }
+    let mut t = *tid;
+    // SnapshotSelf, not the active/latest snapshot: during `INSERT ... SELECT`
+    // the tuple was inserted by *this very command*, and MVCC snapshots never
+    // see a row whose cmin equals their curcid — the read would fail and the
+    // row would silently never be indexed. SnapshotSelf is defined to see the
+    // current command's own insertions, which is exactly the case here.
+    let self_snap: pg_sys::Snapshot = std::ptr::addr_of_mut!(pg_sys::SnapshotSelfData);
+    let ok = pg_sys::table_tuple_fetch_row_version(heap_rel, &mut t, self_snap, slot);
+    let out = if ok {
+        let mut text_null = false;
+        let d_text = pg_sys::slot_getattr(slot, text_attn, &mut text_null);
+        if text_null {
+            None
+        } else {
+            let mut id_null = true;
+            let id = match id_attn {
+                Some(a) => {
+                    let d = pg_sys::slot_getattr(slot, a, &mut id_null);
+                    if id_null {
+                        None
+                    } else {
+                        Some(d.value() as i64)
+                    }
+                }
+                None => None,
+            };
+            let cstr = pg_sys::text_to_cstring(d_text.cast_mut_ptr::<pg_sys::text>());
+            Some((
+                id,
+                std::ffi::CStr::from_ptr(cstr)
+                    .to_string_lossy()
+                    .into_owned(),
+            ))
+        }
+    } else {
+        None
+    };
+    pg_sys::ExecDropSingleTupleTableSlot(slot);
+    out
+}
+
+/// A row was inserted (or updated: PG calls aminsert for the new version).
+///
+/// The doc goes into the transaction's pending buffer and is written at
+/// PRE_COMMIT — one tantivy commit per transaction, and an ABORT discards the
+/// buffer so a rolled-back row never reaches the sidecar. Within the inserting
+/// transaction the row is *not* yet searchable via `@@@` (the flush happens at
+/// commit), which matches the trigger path; a later transaction sees it.
+#[pg_guard]
 unsafe extern "C-unwind" fn aminsert(
-    _index_rel: pg_sys::Relation,
+    index_rel: pg_sys::Relation,
     _values: *mut pg_sys::Datum,
     _isnull: *mut bool,
-    _heap_tuple: pg_sys::ItemPointer,
-    _heap_rel: pg_sys::Relation,
+    heap_tuple: pg_sys::ItemPointer,
+    heap_rel: pg_sys::Relation,
     _check_unique: pg_sys::IndexUniqueCheck::Type,
     _index_unchanged: bool,
     _index_info: *mut pg_sys::IndexInfo,
 ) -> bool {
+    if heap_tuple.is_null() || heap_rel.is_null() || index_rel.is_null() {
+        return false;
+    }
+    let relname = std::ffi::CStr::from_ptr((*(*index_rel).rd_rel).relname.data.as_ptr())
+        .to_string_lossy()
+        .into_owned();
+    let tid = *heap_tuple;
+    // The heap read supplies both reloption columns. If it fails we still index
+    // the key value PG handed us: dropping the row would be a silent omission,
+    // which is worse than an incremental doc without its id.
+    let (id, text) = match read_row(heap_rel, index_rel, &tid) {
+        Some((id, text)) => (id, text),
+        None => {
+            if _values.is_null() || _isnull.is_null() || *_isnull {
+                return false; // NULL key value: nothing to index
+            }
+            let d = *_values;
+            if d.is_null() {
+                return false;
+            }
+            let cstr = pg_sys::text_to_cstring(d.cast_mut_ptr::<pg_sys::text>());
+            (
+                None,
+                std::ffi::CStr::from_ptr(cstr).to_string_lossy().into_owned(),
+            )
+        }
+    };
+    crate::queue_am_insert(&relname, ctid_pack(tid), id, &text);
     false
 }
 
@@ -500,12 +626,42 @@ unsafe extern "C-unwind" fn ambuildempty(_index_rel: pg_sys::Relation) {
 
 // ── vacuum (no-op; sidecar managed by create/merge lifecycle) ───────────
 
+/// VACUUM hands us a callback that answers "is this heap row dead?"; ask it
+/// about every ctid the sidecar still holds and queue the dead ones for
+/// removal. This is what stops the index from growing forever under
+/// insert/delete churn, and it shrinks the window in which a recycled TID can
+/// serve a stale document.
+#[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
-    _info: *mut pg_sys::IndexVacuumInfo,
+    info: *mut pg_sys::IndexVacuumInfo,
     _stats: *mut pg_sys::IndexBulkDeleteResult,
-    _callback: pg_sys::IndexBulkDeleteCallback,
-    _callback_state: *mut std::ffi::c_void,
+    callback: pg_sys::IndexBulkDeleteCallback,
+    callback_state: *mut std::ffi::c_void,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
+    if info.is_null() || callback.is_none() {
+        return std::ptr::null_mut();
+    }
+    let relname = std::ffi::CStr::from_ptr((*(*(*info).index).rd_rel).relname.data.as_ptr())
+        .to_string_lossy()
+        .into_owned();
+    let Some(ctids) = run_all_ctids(&relname) else {
+        return std::ptr::null_mut();
+    };
+    let cb = callback.unwrap();
+    let mut removed = 0i64;
+    for c in ctids {
+        let mut tid = ctid_unpack(c);
+        if cb(&mut tid, callback_state) {
+            crate::queue_am_delete(&relname, c);
+            removed += 1;
+        }
+    }
+    // Deliberately *not* flushed here: the removal is applied at PRE_COMMIT, so
+    // a VACUUM that aborts or crashes cannot leave the sidecar missing documents
+    // for rows that the heap still considers live.
+    if !_stats.is_null() {
+        (*_stats).tuples_removed = removed as f64;
+    }
     std::ptr::null_mut()
 }
 
@@ -654,6 +810,16 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
 /// the bitmap path needs set semantics, and a ranked top-k cannot provide them
 /// without paginating over an ordering that ties can shuffle.
 unsafe fn run_query_all(relname: &str, query: &str) -> Option<Vec<u64>> {
+    run_query_all_with(relname, Some(query))
+}
+
+/// As `run_query_all`, but `None` means "every document" (VACUUM needs the full
+/// ctid set; an empty parsed query would match nothing).
+unsafe fn run_all_ctids(relname: &str) -> Option<Vec<u64>> {
+    run_query_all_with(relname, None)
+}
+
+unsafe fn run_query_all_with(relname: &str, query: Option<&str>) -> Option<Vec<u64>> {
     if registry().lock().ok()?.contains_key(relname) {
         // already loaded in this backend
     } else {
@@ -693,10 +859,17 @@ unsafe fn run_query_all(relname: &str, query: &str) -> Option<Vec<u64>> {
     let idx = lookup(relname).ok()?;
     let searcher = idx.reader.searcher();
     let ctid_field = *ctid_fields().lock().ok()?.get(relname)?;
-    let mut parser = QueryParser::for_index(&idx.index, vec![idx.body]);
-    parser.set_conjunction_by_default();
-    let parsed = parser.parse_query(&sanitize(&nfc(query))).ok()?;
-    let docset = searcher.search(&parsed, &DocSetCollector).ok()?;
+    let docset = match query {
+        Some(q) => {
+            let mut parser = QueryParser::for_index(&idx.index, vec![idx.body]);
+            parser.set_conjunction_by_default();
+            let parsed = parser.parse_query(&sanitize(&nfc(q))).ok()?;
+            searcher.search(&parsed, &DocSetCollector).ok()?
+        }
+        None => searcher
+            .search(&tantivy::query::AllQuery, &DocSetCollector)
+            .ok()?,
+    };
     let mut out = Vec::with_capacity(docset.len());
     for addr in docset {
         let d: tantivy::TantivyDocument = searcher.doc(addr).ok()?;

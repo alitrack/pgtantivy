@@ -55,6 +55,11 @@ pub fn max_scan_rows() -> i32 {
 #[pg_guard]
 pub unsafe extern "C-unwind" fn _PG_init() {
     am::init_reloptions();
+    // Install the savepoint handler at library load, not on the first insert:
+    // a `SAVEPOINT` opened *before* any pgtantivy operation would otherwise
+    // fire START_SUB with no handler attached, and `ROLLBACK TO` it would leave
+    // its buffered rows to be flushed at COMMIT.
+    arm_subxact_handler();
     GucRegistry::define_string_guc(
         c"pgtantivy.index_dir",
         c"Base directory for persistent pgtantivy indexes",
@@ -266,9 +271,11 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<PgIndex>>> {
 }
 
 // ── drift detection: build-time anchor in pgtantivy_meta.json ─────────────
-// The AM index is a snapshot: after CREATE/REINDEX, DML on the heap is
-// never indexed (aminsert is a no-op — documented MVP contract). To make
-// staleness *visible* instead of silently wrong, every build records the
+// The AM keeps up with its table through aminsert/ambulkdelete, but only once
+// the sidecar has been written: a crash between the tantivy commit and the WAL
+// commit can leave the sidecar ahead of the heap, and a sidecar restored from an
+// older bundle can lag it. To make that staleness *visible* instead of silently
+// wrong, every build records the
 // current WAL insertion LSN + timestamp in the sidecar's
 // pgtantivy_meta.json, and incremental writers (add/remove/trigger flush)
 // refresh it. `pgtantivy_drift_check` compares the anchor against the
@@ -1165,6 +1172,42 @@ enum PendingOp {
         index: String,
         id: i64,
     },
+    /// AM path: a heap row whose identity is its ctid (btree-style insert from
+    /// `aminsert`). `id` is the reloption `id_column` value, kept so that
+    /// `pgtantivy_search` on an AM index still returns something useful.
+    CtidUpsert {
+        index: String,
+        ctid: u64,
+        id: Option<i64>,
+        text: String,
+    },
+    /// AM path: a dead ctid reported by `ambulkdelete` (VACUUM).
+    CtidDelete {
+        index: String,
+        ctid: u64,
+    },
+}
+
+impl PendingOp {
+    fn index_name(&self) -> &str {
+        match self {
+            PendingOp::Upsert { index, .. }
+            | PendingOp::Delete { index, .. }
+            | PendingOp::CtidUpsert { index, .. }
+            | PendingOp::CtidDelete { index, .. } => index,
+        }
+    }
+
+    /// Ops that come from a table-backed AM index. Their sidecar is part of the
+    /// index contract, so a failed flush must abort the transaction instead of
+    /// warning: a heap row committed without its index entry is silently
+    /// unsearchable, which is exactly the failure this AM is supposed to remove.
+    fn is_am(&self) -> bool {
+        matches!(
+            self,
+            PendingOp::CtidUpsert { .. } | PendingOp::CtidDelete { .. }
+        )
+    }
 }
 
 fn pending_ops() -> &'static Mutex<Vec<PendingOp>> {
@@ -1172,8 +1215,146 @@ fn pending_ops() -> &'static Mutex<Vec<PendingOp>> {
     P.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Register the PRE_COMMIT flush + ABORT discard for the current transaction.
+///
+/// pgrx's xact callbacks are **per-transaction**: the map is emptied when the
+/// transaction ends, so they must be re-armed by every transaction that queues
+/// something. Within one transaction they must be armed only once, or a
+/// 1,000-row INSERT would append 1,000 copies of the same closure.
+fn arm_xact_callbacks() {
+    if ARMED_TX.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    register_xact_callback(PgXactCallbackEvent::PreCommit, flush_pending);
+    register_xact_callback(PgXactCallbackEvent::Abort, discard_pending);
+    arm_subxact_handler();
+}
+
+fn disarm_xact_callbacks() {
+    ARMED_TX.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+static ARMED_TX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Savepoints need `RegisterSubXactCallback`, which pgrx does not re-export with
+/// a backend-lifetime registration (its wrapper is per-subtransaction). A raw PG
+/// registration lives for the whole backend and costs one call per savepoint.
+fn arm_subxact_handler() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.get().is_some() {
+        return;
+    }
+    unsafe {
+        pg_sys::RegisterSubXactCallback(Some(subxact_callback), std::ptr::null_mut());
+    }
+    let _ = ONCE.set(());
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn subxact_callback(
+    event: pg_sys::SubXactEvent::Type,
+    my_subid: pg_sys::SubTransactionId,
+    _parent_subid: pg_sys::SubTransactionId,
+    _arg: *mut std::ffi::c_void,
+) {
+    match event {
+        pg_sys::SubXactEvent::SUBXACT_EVENT_START_SUB => {
+            let len = pending_ops().lock().map(|g| g.len()).unwrap_or(0);
+            if let Ok(mut m) = subxact_marks().lock() {
+                m.push((my_subid, len));
+            }
+        }
+        pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB => {
+            let mut marks = match subxact_marks().lock() {
+                Ok(m) => m,
+                Err(e) => e.into_inner(),
+            };
+            if let Some(pos) = marks.iter().rposition(|(id, _)| *id == my_subid) {
+                let len = marks[pos].1;
+                marks.truncate(pos);
+                drop(marks);
+                let mut g = match pending_ops().lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                g.truncate(len);
+            }
+        }
+        pg_sys::SubXactEvent::SUBXACT_EVENT_COMMIT_SUB => {
+            if let Ok(mut marks) = subxact_marks().lock() {
+                if let Some(pos) = marks.iter().rposition(|(id, _)| *id == my_subid) {
+                    marks.truncate(pos);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One mark per open subtransaction: the pending-buffer length when it started.
+/// Aborting the subtransaction truncates the buffer back to that length, which
+/// drops exactly the ops it buffered (nested levels included).
+fn subxact_marks() -> &'static Mutex<Vec<(pg_sys::SubTransactionId, usize)>> {
+    static M: OnceLock<Mutex<Vec<(pg_sys::SubTransactionId, usize)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Make sure `relname` is in this backend's registry. `aminsert`/`ambulkdelete`
+/// run in whatever backend happens to take the write, which usually never ran
+/// the build; skipping the op there would lose every row it touched.
+fn ensure_loaded(relname: &str) {
+    let loaded = registry()
+        .lock()
+        .map(|r| r.contains_key(relname))
+        .unwrap_or(false);
+    if loaded {
+        return;
+    }
+    let dir = std::path::Path::new(&index_root()).join(relname);
+    if dir.exists() {
+        if let Err(e) = register_index_at(&dir, relname) {
+            warning!("pgtantivy: could not load AM index '{relname}': {e}");
+        }
+    }
+}
+
+/// Queue one heap row for the PRE_COMMIT flush (called from `aminsert`).
+pub(crate) fn queue_am_insert(relname: &str, ctid: u64, id: Option<i64>, text: &str) {
+    ensure_loaded(relname);
+    {
+        let mut g = match pending_ops().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.push(PendingOp::CtidUpsert {
+            index: relname.to_string(),
+            ctid,
+            id,
+            text: text.to_string(),
+        });
+    }
+    arm_xact_callbacks();
+}
+
+/// Queue one dead ctid for removal (called from `ambulkdelete`).
+pub(crate) fn queue_am_delete(relname: &str, ctid: u64) {
+    ensure_loaded(relname);
+    {
+        let mut g = match pending_ops().lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.push(PendingOp::CtidDelete {
+            index: relname.to_string(),
+            ctid,
+        });
+    }
+    arm_xact_callbacks();
+}
+
 /// Flush all buffered ops: called exactly once per transaction at PRE_COMMIT.
 fn flush_pending() {
+    disarm_xact_callbacks();
     let ops = {
         let mut g = match pending_ops().lock() {
             Ok(g) => g,
@@ -1188,16 +1369,24 @@ fn flush_pending() {
     use std::collections::BTreeMap;
     let mut by_index: BTreeMap<String, Vec<PendingOp>> = BTreeMap::new();
     for op in ops {
-        let k = match &op {
-            PendingOp::Upsert { index, .. } => index.clone(),
-            PendingOp::Delete { index, .. } => index.clone(),
-        };
-        by_index.entry(k).or_default().push(op);
+        by_index
+            .entry(op.index_name().to_string())
+            .or_default()
+            .push(op);
     }
+    // AM groups set this; it aborts the commit instead of warning.
+    let mut hard: Option<String> = None;
     for (name, group) in by_index {
+        let am_group = group.iter().any(PendingOp::is_am);
         let idx = match registry().lock().ok().and_then(|r| r.get(&name).cloned()) {
             Some(i) => i,
             None => {
+                if am_group {
+                    hard = Some(format!(
+                        "index '{name}' is not loaded; refusing to commit a row its \
+                         sidecar cannot see (pgtantivy_load('{name}'))"
+                    ));
+                }
                 warning!(
                     "pgtantivy sync: index '{name}' not loaded; {} op(s) skipped",
                     group.len()
@@ -1211,10 +1400,14 @@ fn flush_pending() {
         {
             Ok(w) => w,
             Err(e) => {
+                if am_group {
+                    hard = Some(format!("writer for '{name}' failed: {e}"));
+                }
                 warning!("pgtantivy sync: writer for '{name}' failed: {e}");
                 continue;
             }
         };
+        let ctid_field = idx.index.schema().get_field("ctid").ok();
         for op in &group {
             match op {
                 PendingOp::Upsert { id, text, .. } => {
@@ -1228,9 +1421,37 @@ fn flush_pending() {
                 PendingOp::Delete { id, .. } => {
                     let _ = writer.delete_term(tantivy::Term::from_field_i64(idx.id, *id));
                 }
+                PendingOp::CtidUpsert {
+                    ctid, id, text, ..
+                } => {
+                    let Some(cf) = ctid_field else {
+                        hard = Some(format!("index '{name}' has no ctid field"));
+                        continue;
+                    };
+                    // Identity is the ctid, so a repeated (ctid) in one
+                    // transaction replaces rather than duplicates.
+                    let _ = writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
+                    let mut d = tantivy::TantivyDocument::new();
+                    d.add_u64(cf, *ctid);
+                    if let Some(v) = id {
+                        d.add_i64(idx.id, *v);
+                    }
+                    d.add_text(idx.body, &nfc(text));
+                    if let Err(e) = writer.add_document(d) {
+                        hard = Some(format!("add_document for '{name}' failed: {e}"));
+                    }
+                }
+                PendingOp::CtidDelete { ctid, .. } => {
+                    if let Some(cf) = ctid_field {
+                        let _ = writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
+                    }
+                }
             }
         }
         if let Err(e) = writer.commit() {
+            if am_group {
+                hard = Some(format!("commit for '{name}' failed: {e}"));
+            }
             warning!("pgtantivy sync: commit for '{name}' failed: {e}");
             continue;
         }
@@ -1238,6 +1459,11 @@ fn flush_pending() {
         let _ = idx.reader.reload();
         refresh_anchor(&idx, &name);
         maybe_auto_merge(&idx, &name);
+    }
+    if let Some(msg) = hard {
+        // A committed heap row with no index entry would be invisible to
+        // every later @@@ scan, so fail the transaction rather than warn.
+        error!("pgtantivy: {msg}");
     }
 }
 
@@ -1262,6 +1488,7 @@ fn pgtantivy_merge(name: String) -> Result<String, Box<dyn std::error::Error>> {
 
 /// Drop all buffered ops (xact ABORT).
 fn discard_pending() {
+    disarm_xact_callbacks();
     let mut g = match pending_ops().lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
@@ -1322,11 +1549,10 @@ fn pgtantivy_sync_trigger<'a>(
         _ => {}
     }
     drop(guard);
-    // lazy one-shot: flush at PRE_COMMIT, drop buffer on ABORT (the static
-    // buffer outlives the transaction, so it must be drained explicitly —
-    // otherwise rolled-back ops leak into the next transaction's flush)
-    register_xact_callback(PgXactCallbackEvent::PreCommit, flush_pending);
-    register_xact_callback(PgXactCallbackEvent::Abort, discard_pending);
+    // Same per-transaction arming as the AM path (one registration per
+    // transaction, not one per row: a 1,000-row statement used to append
+    // 1,000 copies of the same closure).
+    arm_xact_callbacks();
     Ok(None as Option<PgHeapTuple<'a, pgrx::pgbox::AllocatedByPostgres>>)
 }
 

@@ -59,12 +59,11 @@ SELECT count(*) AS ties_25000 FROM scan_ties WHERE body @@@ '同分语料';
 DROP INDEX scan_ties_fts;
 DROP TABLE scan_ties;
 
--- 5) Characterisation, not a completeness claim: this AM is built once and does
---    not consume later INSERTs (`aminsert` returns false; incremental sync is
---    the pgtantivy_create + trigger path, and drift is reported by
---    pgtantivy_drift_check). So a multi-segment tie group cannot be produced
---    through the AM at all — the scan keeps answering from the build-time
---    snapshot while the heap has grown.
+-- 5) Multi-segment tie: build on 10,000 identical docs, then insert 20,000 more
+--    identical docs, so the tie group spans three segments. This is the case a
+--    per-segment top-k union gets wrong, and it also proves the AM is no longer
+--    a build-time snapshot: the transactional insert must add those 20,000 rows
+--    to the sidecar at COMMIT.
 DROP TABLE IF EXISTS scan_seg;
 CREATE TABLE scan_seg (id BIGINT, body TEXT);
 INSERT INTO scan_seg SELECT g, '分段同分语料' FROM generate_series(1, 10000) g;
@@ -72,7 +71,7 @@ CREATE INDEX scan_seg_fts ON scan_seg USING pgtantivy (body)
   WITH (text_column='body', id_column='id', language='chinese');
 INSERT INTO scan_seg SELECT g, '分段同分语料' FROM generate_series(10001, 30000) g;
 SELECT count(*) AS segmented_heap_30000 FROM scan_seg;
-SELECT count(*) AS segmented_scan_10000 FROM scan_seg WHERE body @@@ '分段同分语料';
+SELECT count(*) AS segmented_scan_30000 FROM scan_seg WHERE body @@@ '分段同分语料';
 DROP INDEX scan_seg_fts;
 DROP TABLE scan_seg;
 
