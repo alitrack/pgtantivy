@@ -20,6 +20,31 @@ BEGIN
 END
 $ddl$;
 
+-- This suite runs first in run_e2e.py's order, so nothing has provisioned the
+-- access method yet (a locally installed extension masks that — a fresh CI
+-- cluster exposed it: run 48742348066). Same guarded block as
+-- scan_completeness_e2e.sql: whichever suite runs first creates the objects,
+-- the rest skip.
+DO $am$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_am WHERE amname = 'pgtantivy') THEN
+    EXECUTE $ddl$
+      CREATE FUNCTION pgtantivy_am_handler(internal) RETURNS index_am_handler
+        PARALLEL SAFE IMMUTABLE STRICT COST 0.0001 LANGUAGE c
+        AS '/tmp/pgext/lib/pgtantivy.so', 'pgtantivy_am_handler_wrapper';
+      CREATE FUNCTION pgtantivy_match(text, text) RETURNS bool
+        PARALLEL SAFE IMMUTABLE STRICT LANGUAGE c
+        AS '/tmp/pgext/lib/pgtantivy.so', 'pgtantivy_match_wrapper';
+      CREATE ACCESS METHOD pgtantivy TYPE INDEX HANDLER pgtantivy_am_handler;
+      CREATE OPERATOR FAMILY pgtantivy_ops USING pgtantivy;
+      CREATE OPERATOR @@@ (LEFTARG = text, RIGHTARG = text, PROCEDURE = pgtantivy_match);
+      CREATE OPERATOR CLASS pgtantivy_ops DEFAULT FOR TYPE text USING pgtantivy
+        FAMILY pgtantivy_ops AS OPERATOR 1 @@@ (text, text);
+    $ddl$;
+  END IF;
+END
+$am$;
+
 \echo '=== build: 1000 rows ==='
 DROP TABLE IF EXISTS tx_docs;
 CREATE TABLE tx_docs (id BIGINT, body TEXT);
