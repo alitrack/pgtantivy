@@ -33,10 +33,12 @@ jobs:
 
       - name: Start PostgreSQL 17 and create a peer-auth role
         run: |
-          # The runner image ships createcluster.conf with create_main_cluster=false
-          # and runs its own cluster on 5432 — stop it so 17-main owns the default
+          # The runner image disables automatic main-cluster creation
+          # (createcluster.conf) and its stock 16/main claims 5432 even while
+          # down — stop and drop it so the 17-main we create owns the default
           # port the suites' `psql -d postgres` lands on.
           sudo systemctl stop 'postgresql*' 2>/dev/null || true
+          sudo pg_dropcluster 16 main --stop 2>/dev/null || true
           sudo pg_createcluster 17 main --start 2>/dev/null || sudo pg_ctlcluster 17 main start
           pg_lsclusters
           sudo -u postgres createuser -s "$USER"
