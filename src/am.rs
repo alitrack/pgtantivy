@@ -623,11 +623,20 @@ unsafe extern "C-unwind" fn ambuildempty(_index_rel: pg_sys::Relation) {
 
 // ── vacuum (no-op; sidecar managed by create/merge lifecycle) ───────────
 
+/// How many dead ctids to apply before committing the sidecar mid-vacuum.
+/// VACUUM of a large purge can report millions of them; queueing them all
+/// first (the old behaviour) held every ctid plus its index name in memory
+/// until the vacuum's transaction ended.
+const VACUUM_DELETE_CHUNK: usize = 8192;
+
 /// VACUUM hands us a callback that answers "is this heap row dead?"; ask it
-/// about every ctid the sidecar still holds and queue the dead ones for
-/// removal. This is what stops the index from growing forever under
-/// insert/delete churn, and it shrinks the window in which a recycled TID can
-/// serve a stale document.
+/// about every ctid the sidecar still holds and delete the dead ones.
+///
+/// Deletes are applied *during* the vacuum, not queued for PRE_COMMIT: a ctid
+/// the callback reports is dead to every running transaction, so removing its
+/// document can never hide a live row, and committing every
+/// `VACUUM_DELETE_CHUNK` keeps memory flat on a large purge. (Inserts are still
+/// deferred to PRE_COMMIT — those must roll back with their transaction.)
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -644,29 +653,83 @@ unsafe extern "C-unwind" fn ambulkdelete(
     let Some(ctids) = run_all_ctids(&relname) else {
         return std::ptr::null_mut();
     };
+    let Some(idx) = crate::ensure_loaded_index(&relname) else {
+        return std::ptr::null_mut();
+    };
+    let Some(ctid_field) = idx.index.schema().get_field("ctid").ok() else {
+        return std::ptr::null_mut();
+    };
     let cb = callback.unwrap();
     let mut removed = 0i64;
+    let mut writer = match idx.index.writer::<tantivy::TantivyDocument>(32 * 1024 * 1024) {
+        Ok(w) => w,
+        Err(e) => {
+            pgrx::warning!("pgtantivy vacuum: writer for '{relname}' failed: {e}");
+            return std::ptr::null_mut();
+        }
+    };
+    let mut pending = 0usize;
     for c in ctids {
         let mut tid = ctid_unpack(c);
         if cb(&mut tid, callback_state) {
-            crate::queue_am_delete(&relname, c);
+            let _ = writer.delete_term(tantivy::Term::from_field_u64(ctid_field, c));
             removed += 1;
+            pending += 1;
+            if pending >= VACUUM_DELETE_CHUNK {
+                // Only reset the counter on success: a writer that keeps failing
+                // must not let its own buffer grow without bound, so stop here
+                // and let the next VACUUM retry (a tantivy commit is atomic, so
+                // a failure cannot corrupt what is already committed).
+                match writer.commit() {
+                    Ok(_) => pending = 0,
+                    Err(e) => {
+                        pgrx::warning!("pgtantivy vacuum: commit for '{relname}' failed: {e}");
+                        break;
+                    }
+                }
+            }
         }
     }
-    // Deliberately *not* flushed here: the removal is applied at PRE_COMMIT, so
-    // a VACUUM that aborts or crashes cannot leave the sidecar missing documents
-    // for rows that the heap still considers live.
-    if !_stats.is_null() {
-        (*_stats).tuples_removed = removed as f64;
+    if pending > 0 {
+        if let Err(e) = writer.commit() {
+            pgrx::warning!("pgtantivy vacuum: commit for '{relname}' failed: {e}");
+        }
     }
-    std::ptr::null_mut()
+    drop(writer);
+    let _ = idx.reader.reload();
+    let stats = pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexBulkDeleteResult>())
+        as *mut pg_sys::IndexBulkDeleteResult;
+    (*stats).tuples_removed = removed as f64;
+    (*stats).num_index_tuples = idx.reader.searcher().num_docs() as f64;
+    // `num_docs()` is exact, so this is not an estimate — and VACUUM only
+    // writes `pg_class.reltuples` for a non-estimated count.
+    (*stats).estimated_count = false;
+    stats
 }
 
+/// Report the index's size to VACUUM so `pg_class.reltuples` (and therefore the
+/// planner) sees the real document count instead of a stale zero.
 unsafe extern "C-unwind" fn amvacuumcleanup(
-    _info: *mut pg_sys::IndexVacuumInfo,
-    _stats: *mut pg_sys::IndexBulkDeleteResult,
+    info: *mut pg_sys::IndexVacuumInfo,
+    stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    std::ptr::null_mut()
+    let out = if stats.is_null() {
+        pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexBulkDeleteResult>())
+            as *mut pg_sys::IndexBulkDeleteResult
+    } else {
+        stats
+    };
+    if info.is_null() {
+        return out;
+    }
+    let relname = std::ffi::CStr::from_ptr((*(*(*info).index).rd_rel).relname.data.as_ptr())
+        .to_string_lossy()
+        .into_owned();
+    if let Some(idx) = crate::ensure_loaded_index(&relname) {
+        (*out).num_index_tuples = idx.reader.searcher().num_docs() as f64;
+        (*out).estimated_count = false;
+    }
+    out
 }
 // ── scan callbacks (bitmap path) ─────────────────────────────────────────
 

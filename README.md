@@ -199,10 +199,18 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 > `CREATE INDEX ... USING pgtantivy` builds a snapshot and then **keeps up with
 > the table**: `aminsert` buffers each inserted row and writes the buffer as one
 > tantivy commit at `PRE_COMMIT` (an `ABORT` throws the buffer away, so a
-> rolled-back row never becomes searchable), and `ambulkdelete` drops the ctids
-> VACUUM reports dead. A wrinkle worth knowing: a row inserted in the *current*
-> transaction is not yet visible to `@@@` in that same transaction — the flush
-> happens at commit.
+> rolled-back row never becomes searchable), and `ambulkdelete` deletes the ctids
+> VACUUM reports dead — during the vacuum, in batches of 8,192 ctids, because a
+> ctid VACUUM calls dead is dead to every transaction and removing its document
+> can never hide a live row. (Queuing them for commit instead, as this did
+> before, held every ctid plus its index name in memory for the whole vacuum.)
+> If the VACUUM itself fails part-way, the documents already removed belong to
+> rows that are dead either way — an aborted vacuum does not resurrect them, so
+> nothing visible is lost.
+> `amvacuumcleanup` now reports the real document count, so `pg_class.reltuples`
+> for the index tracks the sidecar instead of staying stale. A wrinkle worth
+> knowing: a row inserted in the *current* transaction is not yet visible to
+> `@@@` in that same transaction — the flush happens at commit.
 >
 > Each AM document is keyed by its **ctid**, read back from the heap with
 > `SnapshotSelf` (no MVCC snapshot can see a row inserted by the very command
@@ -215,8 +223,9 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 >
 > - **Crash window.** The sidecar commits before the WAL commit record, so a
 >   crash can leave documents for a transaction the heap rolled back. `@@@`
->   filters them at heap fetch, but a recycled TID could turn one into a wrong
->   row — `REINDEX` after recovery is the contract (unchanged).
+>   filters them at heap fetch and the recheck below drops any that a recycled
+>   TID points at, so the cost of a crash is missed hits, not wrong rows —
+>   `REINDEX` after recovery still restores full recall.
 > - **Stale documents are filtered, not returned.** Documents are keyed by ctid,
 >   so one can outlive its row (crash between the sidecar commit and the WAL
 >   commit; a multi-index transaction that failed on a later group). `@@@`'s

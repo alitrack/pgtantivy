@@ -315,8 +315,9 @@ pub(crate) fn match_token_sets(query: &str) -> Vec<Vec<String>> {
 ///
 /// ⛔ `match_token_sets` mirrors exactly these two (jieba tokens for cjk,
 /// alphanumeric runs for simple). If a *stemming* or normalizing filter is ever
-/// added here, it must be mirrored there too — otherwise the `@@@` heap
-/// recheck stops being implied by an index hit and silently drops rows.
+/// added here, or the jieba tokenization *mode* changes (search / default /
+/// cut_all), it must be mirrored there too — otherwise the `@@@` heap recheck
+/// stops being implied by an index hit and silently drops rows.
 fn analyzer(lang: &str) -> TextAnalyzer {
     if lang == "chinese" || lang == "zh" {
         TextAnalyzer::builder(JiebaTokenizer)
@@ -1289,11 +1290,6 @@ enum PendingOp {
         id: Option<i64>,
         text: String,
     },
-    /// AM path: a dead ctid reported by `ambulkdelete` (VACUUM).
-    CtidDelete {
-        index: String,
-        ctid: u64,
-    },
 }
 
 impl PendingOp {
@@ -1302,7 +1298,7 @@ impl PendingOp {
             PendingOp::Upsert { index, .. }
             | PendingOp::Delete { index, .. }
             | PendingOp::CtidUpsert { index, .. }
-            | PendingOp::CtidDelete { index, .. } => index,
+            => index,
         }
     }
 
@@ -1313,7 +1309,7 @@ impl PendingOp {
     fn is_am(&self) -> bool {
         matches!(
             self,
-            PendingOp::CtidUpsert { .. } | PendingOp::CtidDelete { .. }
+            PendingOp::CtidUpsert { .. }
         )
     }
 }
@@ -1426,6 +1422,13 @@ fn ensure_loaded(relname: &str) {
     }
 }
 
+/// `ensure_loaded` plus the registry entry itself, for callers that are about to
+/// write to the sidecar (VACUUM's bulk delete).
+pub(crate) fn ensure_loaded_index(relname: &str) -> Option<std::sync::Arc<PgIndex>> {
+    ensure_loaded(relname);
+    registry().lock().ok().and_then(|r| r.get(relname).cloned())
+}
+
 /// Refuse to buffer past `pgtantivy.max_pending_rows`.
 ///
 /// Called with the buffer lock already released: `error!` longjmps out of the
@@ -1463,22 +1466,6 @@ pub(crate) fn queue_am_insert(relname: &str, ctid: u64, id: Option<i64>, text: &
         g.len()
     };
     check_pending_cap(len);
-}
-
-/// Queue one dead ctid for removal (called from `ambulkdelete`).
-pub(crate) fn queue_am_delete(relname: &str, ctid: u64) {
-    ensure_loaded(relname);
-    arm_xact_callbacks();
-    {
-        let mut g = match pending_ops().lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        g.push(PendingOp::CtidDelete {
-            index: relname.to_string(),
-            ctid,
-        });
-    }
 }
 
 /// Flush all buffered ops: called exactly once per transaction at PRE_COMMIT.
@@ -1568,11 +1555,6 @@ fn flush_pending() {
                     d.add_text(idx.body, &nfc(text));
                     if let Err(e) = writer.add_document(d) {
                         hard = Some(format!("add_document for '{name}' failed: {e}"));
-                    }
-                }
-                PendingOp::CtidDelete { ctid, .. } => {
-                    if let Some(cf) = ctid_field {
-                        let _ = writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
                     }
                 }
             }
