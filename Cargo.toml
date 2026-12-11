@@ -12,6 +12,8 @@ pg17 = ["pgrx/pg17"]
 pg18 = ["pgrx/pg18"]
 pg19 = ["pgrx/pg19"]
 pg_test = []
+# Internal scoring experiment; excluded from default builds.
+rank_probe = []
 
 [dependencies]
 pgrx = "=0.20.0"

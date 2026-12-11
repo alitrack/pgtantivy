@@ -28,6 +28,9 @@ pub mod hybrid;
 pub mod s3;
 pub mod snapshot;
 
+#[cfg(feature = "rank_probe")]
+mod rank_probe;
+
 // GUC pgtantivy.index_dir: where persistent indexes live. Empty (the
 // default) resolves to $PGDATA/pgtantivy.
 static INDEX_DIR_GUC: GucSetting<Option<CString>> =

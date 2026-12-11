@@ -125,10 +125,13 @@ fn pgtantivy_am_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::Inde
         // never form an index path — with 0, `body @@@ 'q'` degenerates to a seq
         // scan running the naive substring fallback per row (pit #10: measured
         // 91ms/q + 4/9 recall on the 100k bench vs 0.2ms/9/9 for the BM25 path).
-        n.amstrategies = 1;
+        n.amstrategies = if cfg!(feature = "rank_probe") { 2 } else { 1 };
+        // Experimental ordering requires a predicate: sidecars omit NULL bodies.
+        // A pure ORDER BY must keep its complete seqscan/sort fallback.
+        n.amcanorderbyop = cfg!(feature = "rank_probe");
         n.amsupport = 0;
         n.amcanmulticol = false;
-        n.amoptionalkey = true;
+        n.amoptionalkey = !cfg!(feature = "rank_probe");
         n.amcanparallel = false;
         n.amkeytype = pg_sys::InvalidOid;
 
@@ -143,7 +146,11 @@ fn pgtantivy_am_handler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::Inde
         n.ambeginscan = Some(ambeginscan as _);
         n.amrescan = Some(amrescan as _);
         n.amendscan = Some(amendscan as _);
-        n.amgettuple = None; // bitmap-only for now
+        n.amgettuple = None; // bitmap-only in default builds
+        #[cfg(feature = "rank_probe")]
+        {
+            n.amgettuple = Some(amgettuple as _);
+        }
         n.amgetbitmap = Some(amgetbitmap as _);
         n
     });
@@ -767,27 +774,36 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
 }
 // ── scan callbacks (bitmap path) ─────────────────────────────────────────
 
-/// Scan-private state. The AM is bitmap-only (`amgettuple` is None), so there is
-/// no row cursor to keep — just enough to re-run the query in `amgetbitmap`.
+/// Scan-private state. Default builds only retain the bitmap predicate.
+/// Experimental tuple scans additionally materialize an ordered candidate cursor.
 struct AmScanState {
     /// Relation whose sidecar answers this scan.
     relname: String,
     /// Sanitized query text; empty means "nothing to fetch".
     query: String,
+    #[cfg(feature = "rank_probe")]
+    ordering: Option<String>,
+    #[cfg(feature = "rank_probe")]
+    rows: Option<Vec<(u64, f64)>>,
+    #[cfg(feature = "rank_probe")]
+    cursor: usize,
 }
 
 
 /// Extract the @@@ query string from the first scan key.
 unsafe fn query_from_scankeys(scan: pg_sys::IndexScanDesc) -> Option<String> {
     let sd = &mut *scan;
-    if sd.numberOfKeys < 1 || sd.keyData.is_null() {
+    if sd.numberOfKeys < 1 {
         return None;
     }
-    let key = &*sd.keyData;
-    if key.sk_argument.value() == 0 {
+    text_from_scankey(sd.keyData)
+}
+
+unsafe fn text_from_scankey(key: *const pg_sys::ScanKeyData) -> Option<String> {
+    if key.is_null() || (*key).sk_argument.value() == 0 {
         return None;
     }
-    let cstr = pg_sys::text_to_cstring(key.sk_argument.cast_mut_ptr::<pg_sys::text>());
+    let cstr = pg_sys::text_to_cstring((*key).sk_argument.cast_mut_ptr::<pg_sys::text>());
     if cstr.is_null() {
         return None;
     }
@@ -804,19 +820,42 @@ unsafe extern "C-unwind" fn ambeginscan(
     norderbys: i32,
 ) -> pg_sys::IndexScanDesc {
     let r = pg_sys::RelationGetIndexScan(index_rel, nkeys, norderbys);
+    #[cfg(feature = "rank_probe")]
+    {
+        // RelationGetIndexScan uses palloc, not palloc0: these AM-owned
+        // pointers are otherwise indeterminate for scans without ORDER BY.
+        (*r).xs_orderbyvals = std::ptr::null_mut();
+        (*r).xs_orderbynulls = std::ptr::null_mut();
+        if norderbys > 0 {
+            (*r).xs_orderbyvals = pg_sys::palloc0(
+                norderbys as usize * std::mem::size_of::<pg_sys::Datum>(),
+            ).cast();
+            (*r).xs_orderbynulls = pg_sys::palloc0(
+                norderbys as usize * std::mem::size_of::<bool>(),
+            ).cast();
+        }
+    }
     r
 }
 
 unsafe extern "C-unwind" fn amrescan(
     scan: pg_sys::IndexScanDesc,
     keys: pg_sys::ScanKey,
-    _nkeys: i32,
-    _orderbys: pg_sys::ScanKey,
-    _norderbys: i32,
+    nkeys: i32,
+    orderbys: pg_sys::ScanKey,
+    norderbys: i32,
 ) {
     let sd = &mut *scan;
-    if !keys.is_null() {
-        sd.keyData = keys;
+    // Keep the descriptor's own allocations; runtime key arrays belong to core.
+    if !keys.is_null() && nkeys > 0 {
+        std::ptr::copy(keys, sd.keyData, nkeys as usize);
+    }
+    if !orderbys.is_null() && norderbys > 0 {
+        std::ptr::copy(orderbys, sd.orderByData, norderbys as usize);
+    }
+    if !sd.opaque.is_null() {
+        drop(Box::from_raw(sd.opaque as *mut AmScanState));
+        sd.opaque = std::ptr::null_mut();
     }
     let relname =
         std::ffi::CStr::from_ptr((*(*sd.indexRelation).rd_rel).relname.data.as_ptr())
@@ -825,7 +864,16 @@ unsafe extern "C-unwind" fn amrescan(
     // Materialize in amgetbitmap: the predicate path must see *every* match,
     // so nothing is fetched or capped here.
     let query = query_from_scankeys(scan).unwrap_or_default();
-    sd.opaque = Box::into_raw(Box::new(AmScanState { relname, query })) as *mut _;
+    sd.opaque = Box::into_raw(Box::new(AmScanState {
+        relname,
+        query,
+        #[cfg(feature = "rank_probe")]
+        ordering: if sd.numberOfOrderBys > 0 { text_from_scankey(sd.orderByData) } else { None },
+        #[cfg(feature = "rank_probe")]
+        rows: None,
+        #[cfg(feature = "rank_probe")]
+        cursor: 0,
+    })) as *mut _;
     // `xs_recheck` only matters to `amgettuple`; the bitmap path decides per
     // batch in `tbm_add_tuples` (see amgetbitmap). Keep both in step anyway.
     sd.xs_recheck = crate::recheck_enabled();
@@ -837,6 +885,61 @@ unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
         drop(Box::from_raw(sd.opaque as *mut AmScanState));
         sd.opaque = std::ptr::null_mut();
     }
+    #[cfg(feature = "rank_probe")]
+    {
+        if !sd.xs_orderbyvals.is_null() {
+            pg_sys::pfree(sd.xs_orderbyvals.cast());
+            sd.xs_orderbyvals = std::ptr::null_mut();
+        }
+        if !sd.xs_orderbynulls.is_null() {
+            pg_sys::pfree(sd.xs_orderbynulls.cast());
+            sd.xs_orderbynulls = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(feature = "rank_probe")]
+#[pg_guard]
+unsafe extern "C-unwind" fn amgettuple(
+    scan: pg_sys::IndexScanDesc,
+    direction: pg_sys::ScanDirection::Type,
+) -> bool {
+    if direction != pg_sys::ScanDirection::ForwardScanDirection {
+        panic!("pgtantivy rank probe: only forward scans are supported");
+    }
+    let sd = &mut *scan;
+    if sd.numberOfOrderBys > 1 {
+        panic!("pgtantivy rank probe: multiple ordering expressions are not supported");
+    }
+    if sd.opaque.is_null() {
+        return false;
+    }
+    let state = &mut *(sd.opaque as *mut AmScanState);
+    if state.rows.is_none() {
+        state.rows = Some(crate::rank_probe::candidates(
+            &state.relname, &state.query, state.ordering.as_deref(),
+        ).unwrap_or_else(|e| panic!("{e}")));
+    }
+    let rows = state.rows.as_ref().unwrap();
+    let Some(&(ctid, score)) = rows.get(state.cursor) else {
+        return false;
+    };
+    state.cursor += 1;
+    sd.xs_heaptid = pg_sys::ItemPointerData {
+        ip_blkid: pg_sys::BlockIdData {
+            bi_hi: ((ctid >> 48) & 0xffff) as u16,
+            bi_lo: ((ctid >> 32) & 0xffff) as u16,
+        },
+        ip_posid: (ctid & 0xffff) as u16,
+    };
+    // Core checks the whole qual, including additional pushed predicates.
+    sd.xs_recheck = true;
+    sd.xs_recheckorderby = false;
+    if sd.numberOfOrderBys == 1 {
+        *sd.xs_orderbyvals = score.into_datum().unwrap();
+        *sd.xs_orderbynulls = false;
+    }
+    true
 }
 
 #[pg_guard]

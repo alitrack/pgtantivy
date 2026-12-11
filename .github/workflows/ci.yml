@@ -55,3 +55,14 @@ jobs:
 
       - name: Run the SQL end-to-end suites
         run: python3 tests/run_e2e.py
+
+      - name: Build the optional ranked AM experiment
+        env:
+          PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/17/bin/pg_config
+        run: cargo build --release --features pg17,rank_probe
+
+      - name: Verify ranked AM in its own PostgreSQL instance
+        env:
+          PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/17/bin/pg_config
+          TMPDIR: ${{ runner.temp }}
+        run: bash tests/run_rank_probe.sh "$PWD/target/release/libpgtantivy.so"

@@ -1,0 +1,23 @@
+{
+  "baseline_commit": "cc41444",
+  "baseline_warning_count": 29,
+  "experimental_warning_count": 28,
+  "new_warning_count": 0,
+  "removed_warning_count": 1,
+  "new_warnings": [],
+  "removed_warnings": [
+    [
+      "clippy::let_and_return",
+      "returning the result of a `let` binding from a block",
+      [
+        [
+          "src/am.rs",
+          [
+            "    r"
+          ]
+        ]
+      ]
+    ]
+  ],
+  "comparison": "code, message, normalized source filename and primary source text; line offsets ignored"
+}
