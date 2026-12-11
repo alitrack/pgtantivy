@@ -1,0 +1,23 @@
+{
+  "allowed_errors": [
+    "psql:pending_cap_e2e:28: pgtantivy: this transaction has buffered 6 rows, over pgtantivy.max_pending_rows = 5. Commit in batches, raise the GUC, or build the index after the bulk load (CREATE INDEX/REINDEX) — rows are never silently dropped from the index.",
+    "psql:pending_cap_e2e:80: pgtantivy: this transaction has buffered 6 rows, over pgtantivy.max_pending_rows = 5. Commit in batches, raise the GUC, or build the index after the bulk load (CREATE INDEX/REINDEX) — rows are never silently dropped from the index."
+  ],
+  "pairs": {
+    "after_next_txn_1003": "1003",
+    "after_raise_6": "6",
+    "at_cap_6": "6",
+    "built_1000": "1000",
+    "heap_rows_after_fail_1000": "1000",
+    "leaked_over_cap_0": "0",
+    "match_after_fail_1000": "0",
+    "sidecar_after_fail_1000": "1000",
+    "sidecar_after_next_1003": "1003",
+    "sidecar_after_raise_1009": "1009",
+    "sidecar_before": "1000",
+    "trig_created": "t",
+    "trig_heap_after_fail_0": "0",
+    "trig_sidecar_after_3": "3",
+    "trig_sidecar_after_fail_0": "0"
+  }
+}

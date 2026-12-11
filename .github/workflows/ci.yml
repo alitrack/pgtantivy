@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 17 and build deps
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-17 postgresql-server-dev-17 clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the extension against PG 17
+        env:
+          PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/17/bin/pg_config
+        run: cargo build --release --features pg17
+
+      - name: Start PostgreSQL and create a peer-auth role
+        run: |
+          sudo pg_ctlcluster 17 main start
+          sudo -u postgres createuser -s "$USER"
+          psql -d postgres -c "select version();"
+
+      - name: Install the shared library where the suites LOAD it from
+        run: |
+          sudo mkdir -p /tmp/pgext/lib
+          sudo cp -f target/release/libpgtantivy.so /tmp/pgext/lib/pgtantivy.so
+          sudo chmod 755 /tmp/pgext/lib/pgtantivy.so
+
+      - name: Run the SQL end-to-end suites
+        run: python3 tests/run_e2e.py

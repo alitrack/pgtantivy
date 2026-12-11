@@ -1,0 +1,18 @@
+{
+  "allowed_errors": [],
+  "pairs": {
+    "after_commit_1050": "1050",
+    "after_first_savepoint_1000": "1000",
+    "after_multi_1090": "1090",
+    "after_rollback_1050": "1050",
+    "after_savepoint_1095": "1095",
+    "after_update_1094": "1094",
+    "after_vacuum_1044": "1044",
+    "built_1000": "1000",
+    "inside_txn_1050": "1050",
+    "leaked_token_via_query_0": "0",
+    "sidecar_docs_1000": "1000",
+    "sidecar_docs_1095": "1095",
+    "updated_row_found_1": "1"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "allowed_errors": [],
+  "pairs": {
+    "after_toggle_still_1000": "1000",
+    "index_path_1000": "1000",
+    "index_path_lower_1000": "1000",
+    "lower_true": "t",
+    "mismatched_rows_after_recheck_0": "0",
+    "mismatched_rows_kept_200": "200",
+    "missing_false": "f",
+    "punct_not_false_killed": "t",
+    "seqscan_path_1000": "1000",
+    "seqscan_path_lower_1000": "1000",
+    "simple_punct_hits_200": "200",
+    "token_and_true": "t",
+    "upper_query_true": "t"
+  }
+}

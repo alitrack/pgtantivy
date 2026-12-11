@@ -1,0 +1,12 @@
+{
+  "allowed_errors": [
+    "psql:scan_completeness_e2e:43: pgtantivy: scan matched 15000 rows, more than pgtantivy.max_scan_rows = 10000; narrow the query or raise the setting (0 = unlimited)"
+  ],
+  "pairs": {
+    "expect_15000": "15000",
+    "segmented_heap_30000": "30000",
+    "segmented_scan_30000": "30000",
+    "still_15000": "15000",
+    "ties_25000": "25000"
+  }
+}

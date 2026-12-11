@@ -1,0 +1,14 @@
+{
+  "allowed_errors": [],
+  "pairs": {
+    "after_reinsert_1": "1",
+    "built_20000": "20000",
+    "index_reltuples_15000": "15000",
+    "index_reltuples_20000": "20000",
+    "searchable_0": "0",
+    "searchable_15000": "15000",
+    "sidecar_1": "2",
+    "sidecar_15000": "15000",
+    "sidecar_empty_0": "0"
+  }
+}
