@@ -64,8 +64,8 @@ pub fn max_scan_rows() -> i32 {
     MAX_SCAN_ROWS_GUC.get()
 }
 
-#[allow(non_snake_case)]
-#[no_mangle]
+// pgrx 0.20's #[pg_guard] emits its own #[unsafe(no_mangle)] (and
+// #[allow(non_snake_case)]) for _PG_init, so the explicit attribute is gone.
 #[pg_guard]
 pub unsafe extern "C-unwind" fn _PG_init() {
     am::init_reloptions();
@@ -1698,18 +1698,27 @@ fn pgtantivy_list(
     TableIterator::new(rows)
 }
 
-/// BM25 search over a named index. AND semantics, sanitized.
+/// BM25 search over a named index, sanitized.
+///
+/// Multi-term queries are composed with OR (disjunction) by default — the
+/// tantivy `QueryParser` default, and the same bag-of-words model PG's
+/// `to_tsquery`/`plainto_tsquery` use; each term contributes to the BM25
+/// score. Set `conjunctive` to AND all terms (the pre-0.6 default), e.g.
+/// for precision-oriented filters.
 #[pg_extern]
 fn pgtantivy_search(
     name: String,
     query: String,
     top_k: i64,
+    conjunctive: default!(bool, "false"),
 ) -> Result<TableIterator<'static, (name!(id, i64), name!(score, f64))>, Box<dyn std::error::Error>>
 {
     let idx = lookup(&name)?;
     let searcher = idx.reader.searcher();
     let mut parser = QueryParser::for_index(&idx.index, vec![idx.body]);
-    parser.set_conjunction_by_default();
+    if conjunctive {
+        parser.set_conjunction_by_default();
+    }
     let parsed = parser
         .parse_query(&sanitize(&nfc(&query)))
         .map_err(|e| format!("pgtantivy: bad query: {e}"))?;
@@ -1726,16 +1735,22 @@ fn pgtantivy_search(
 }
 
 /// Highlighted fragment (markers [HIGHLIGHT]/[/HIGHLIGHT]).
+///
+/// `conjunctive` mirrors `pgtantivy_search` (default OR); keep the two
+/// consistent for a query so the snippet highlights match the search.
 #[pg_extern]
 fn pgtantivy_snippet(
     name: String,
     query: String,
     text: String,
+    conjunctive: default!(bool, "false"),
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let idx = lookup(&name)?;
     let searcher = idx.reader.searcher();
     let mut parser = QueryParser::for_index(&idx.index, vec![idx.body]);
-    parser.set_conjunction_by_default();
+    if conjunctive {
+        parser.set_conjunction_by_default();
+    }
     let parsed = parser
         .parse_query(&sanitize(&nfc(&query)))
         .map_err(|e| format!("pgtantivy: bad query: {e}"))?;
@@ -1757,14 +1772,28 @@ fn nfc(s: &str) -> String {
 }
 
 pub(crate) fn sanitize(q: &str) -> String {
+    // Map every non-alphanumeric character to a space, so the text handed to
+    // tantivy's QueryParser can only contain space-separated alphanumeric
+    // "terms" and never a DSL construct.
+    //
+    // Why an allow-list and not a deny-list of metacharacters: the QueryParser
+    // has a large DSL surface (range `> < >= <= [ {`, set `IN`, phrase, prefix
+    // `~`, boost `^`, string-literal quote `' "`, ...). A deny-list keeps
+    // missing new operators, and each miss is a hard error (e.g. a bare `>`
+    // becomes an unbounded *range* on a text field -> "Range query need to
+    // target a specific field", and a bare `'` a Syntax Error). Real user
+    // queries hit these ("y > x", "can't", "..., FL").
+    //
+    // This is consistent with the index by construction: the SAME tokenizer
+    // (SimpleTokenizer for english / Jieba for chinese, + LowerCaser) tokenizes
+    // both the indexed documents and this query string, and it already
+    // discards every non-alphanumeric character. So stripping punctuation here
+    // cannot change which terms a query matches - it only removes characters
+    // the parser would otherwise interpret as operators. Unicode-aware
+    // (char::is_alphanumeric), so CJK ideographs are preserved for the jieba
+    // path and only Latin-script punctuation is stripped.
     q.chars()
-        .map(|c| {
-            if "+^-&|!(){}[]^\"~*?:\\/".contains(c) {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect()
 }
 
