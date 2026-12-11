@@ -1,20 +1,22 @@
 //! Internal experiment: explicit-corpus scoring and predicate-backed AM ordering.
-//! Excluded unless `rank_probe` is enabled. Scalar evaluation builds a one-row
-//! RAM index per call; AM candidates use the real corpus segment scorers.
+//! Excluded unless `rank_probe` is enabled. Single terms use the native BM25
+//! weight directly; complex scalar queries retain the one-row RAM reference.
 use pgrx::prelude::*;
 use tantivy::collector::DocSetCollector;
-use tantivy::query::{EnableScoring, QueryParser};
-use tantivy::schema::Value;
+use tantivy::fieldnorm::FieldNormReader;
+use tantivy::query::{Bm25Weight, EnableScoring, Query, QueryParser, TermQuery};
+use tantivy::schema::{FieldType, IndexRecordOption, Value};
+use tantivy::tokenizer::{TokenStream, MAX_TOKEN_LEN};
 use tantivy::{doc, DocSet, Index, TERMINATED};
 
 /// Negative corpus BM25; zero for NULL or nonmatching body text.
 ///
-/// The query weight uses the reference corpus's statistics. A one-document RAM
-/// index supplies the input body's postings and quantized fieldnorms. This also
-/// works for existing sidecars, which do NOT store the original body text.
+/// Single body terms use Tantivy's corpus BM25 weight and norm codec directly.
+/// Complex query weights use a one-document RAM segment with the same schema
+/// and tokenizers. Neither path needs the original text to be STORED.
 ///
-/// Not a public API: expensive per-row indexing, no statement-wide searcher
-/// pinning or privilege design yet. No AM/planner changes or current-score global.
+/// Not a public API: complex queries still index one RAM document per row;
+/// statement-wide searcher pinning and privilege design are not implemented.
 #[pg_extern]
 fn pgtantivy_rank_probe(
     index_name: String,
@@ -22,10 +24,32 @@ fn pgtantivy_rank_probe(
     query: String,
     conjunctive: default!(bool, "false"),
 ) -> Result<f64, Box<dyn std::error::Error>> {
-    let idx = crate::lookup(&index_name)?;
+    score_body(&index_name, body, &query, conjunctive, false)
+}
+
+/// Strict test entry: a non-TermQuery cannot silently take the RAM reference.
+#[pg_extern]
+fn pgtantivy_rank_fast_probe(
+    index_name: String,
+    body: Option<String>,
+    query: String,
+    conjunctive: default!(bool, "false"),
+) -> Result<f64, Box<dyn std::error::Error>> {
+    score_body(&index_name, body, &query, conjunctive, true)
+}
+
+fn score_body(
+    index_name: &str,
+    body: Option<String>,
+    query: &str,
+    conjunctive: bool,
+    require_fast: bool,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let idx = crate::lookup(index_name)?;
     let Some(body) = body else {
         return Ok(0.0);
     };
+    let body = crate::nfc(&body);
     let searcher = idx.reader.searcher();
     if searcher.num_docs() == 0 {
         return Ok(0.0);
@@ -34,7 +58,13 @@ fn pgtantivy_rank_probe(
     if conjunctive {
         parser.set_conjunction_by_default();
     }
-    let parsed = parser.parse_query(&crate::sanitize(&crate::nfc(&query)))?;
+    let parsed = parser.parse_query(&crate::sanitize(&crate::nfc(query)))?;
+    if let Some(score) = direct_term_score(&idx, &searcher, &body, parsed.as_ref())? {
+        return Ok(score);
+    }
+    if require_fast {
+        return Err("ranking fast probe requires one analyzed body term with fieldnorms and frequency postings".into());
+    }
     // Corpus df / average length are fixed in this weight, rather than taking
     // the meaningless statistics of the one-row RAM index below.
     let weight = parsed.weight(EnableScoring::enabled_from_searcher(&searcher))?;
@@ -43,7 +73,7 @@ fn pgtantivy_rank_probe(
         .tokenizers(idx.index.tokenizers().clone())
         .create_in_ram()?;
     let mut writer = scratch.writer_with_num_threads(1, 16 * 1024 * 1024)?;
-    writer.add_document(doc!(idx.body => crate::nfc(&body)))?;
+    writer.add_document(doc!(idx.body => body))?;
     writer.commit()?;
     drop(writer);
     let reader = scratch.reader()?;
@@ -55,6 +85,57 @@ fn pgtantivy_rank_probe(
         }
     }
     Ok(0.0)
+}
+
+/// Score a single body term with Tantivy's own corpus weight and norm codec.
+/// Other query shapes deliberately retain the RAM-segment reference path.
+fn direct_term_score(
+    idx: &crate::PgIndex,
+    searcher: &tantivy::Searcher,
+    body: &str,
+    parsed: &dyn Query,
+) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let Some(term_query) = parsed.downcast_ref::<TermQuery>() else {
+        return Ok(None);
+    };
+    let term = term_query.term();
+    let value = term.value();
+    let Some(term_text) = value.as_str() else {
+        return Ok(None);
+    };
+    let schema = idx.index.schema();
+    let field = schema.get_field_entry(idx.body);
+    let FieldType::Str(options) = field.field_type() else {
+        return Ok(None);
+    };
+    let frequencies = options.get_indexing_options().is_some_and(|options| {
+        matches!(options.index_option(), IndexRecordOption::WithFreqs | IndexRecordOption::WithFreqsAndPositions)
+    });
+    if term.field() != idx.body || !field.has_fieldnorms() || !frequencies {
+        return Ok(None);
+    }
+    let mut analyzer = idx.index.tokenizer_for_field(idx.body)?;
+    let mut tokens = analyzer.token_stream(body);
+    let mut count: u32 = 0;
+    let mut frequency: u32 = 0;
+    while tokens.advance() {
+        let token = tokens.token();
+        // Tantivy drops oversized tokens when indexing. Do not silently
+        // truncate input in the new direct scorer: this case fails explicitly.
+        if token.text.len() > MAX_TOKEN_LEN {
+            return Err(format!("ranking input token exceeds Tantivy MAX_TOKEN_LEN ({MAX_TOKEN_LEN} bytes)").into());
+        }
+        count = count.checked_add(1).ok_or("ranking token count exceeds u32")?;
+        if token.text == term_text {
+            frequency = frequency.checked_add(1).ok_or("ranking term frequency exceeds u32")?;
+        }
+    }
+    if frequency == 0 {
+        return Ok(Some(0.0));
+    }
+    let weight = Bm25Weight::for_terms(searcher, std::slice::from_ref(term))?;
+    let norm = FieldNormReader::fieldnorm_to_id(count);
+    Ok(Some(-(weight.score(norm, frequency) as f64)))
 }
 
 /// Experimental ordered AM candidates. The first predicate supplies a superset

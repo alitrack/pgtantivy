@@ -51,9 +51,18 @@ sequential-scan/sort fallback. The fixture requires non-NULL ID values because
 existing AM build behavior skips NULL `id_column` rows.
 
 The AM materializes and sorts candidates internally; absence of a PostgreSQL
-Sort does not demonstrate a speedup or streaming top-k execution. The scalar
-fallback creates a one-document RAM index per row, uses the real corpus query
-Weight with matching schema/tokenizers, and is intentionally expensive.
+Sort does not demonstrate a speedup or streaming top-k execution. For a single
+analyzed body TermQuery with fieldnorms and frequency postings, scalar scoring
+now uses Tantivy's own `Bm25Weight` and norm codec directly, without a RAM writer.
+Complex query shapes still create a one-document RAM index per row using the
+corpus Weight, and remain intentionally expensive. For non-NULL bodies in a
+nonempty corpus, the strict fast test entry rejects
+unsupported query shapes instead of silently taking the reference path. Both
+scalar entries still return zero before query parsing for NULL bodies or empty
+corpora. Oversized tokens fail explicitly on the direct path, including when
+selected by the main scalar entry. This intentionally differs from Tantivy's
+indexer, which drops those tokens; complex query shapes retain that old reference
+behavior. This experiment does not claim equivalence for every possible input.
 
 ## Corrections established by testing
 
@@ -80,13 +89,13 @@ Before a public feature or merge into the normal path:
   multi-index/analyzer compatibility.
 - Share a statement-pinned corpus view between AM ordering and SQL expression
   projection, including concurrent refresh behavior.
-- Avoid per-row RAM-index construction on the optimized path while keeping
-  correct standalone evaluation.
+- Extend the no-RAM scalar path beyond the verified single-term cases while
+  keeping correct standalone evaluation and explicit input limits.
 - Verify NULL ordering parameters, multiple ordering expressions, directions,
   cancellation/error cleanup and memory-context lifetimes.
-- Check PG18/19 interfaces. CI now builds the optional feature and invokes the
-  independent-instance runner after the default suite; its first branch result
-  must still be verified before treating that coverage as passing.
+- Check PG18/19 interfaces. CI builds the optional feature and invokes the
+  independent-instance runner after the default suite. Checkpoint `5979b10`
+  passed run `48763903002`; subsequent changes require their own CI result.
 
 The constant planner cost model is unchanged. Cost estimation is the next
 candidate after the ranking feature's contract has been closed.
