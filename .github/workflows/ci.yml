@@ -31,11 +31,18 @@ jobs:
           PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/17/bin/pg_config
         run: cargo build --release --features pg17
 
-      - name: Start PostgreSQL and create a peer-auth role
+      - name: Start PostgreSQL 17 and create a peer-auth role
         run: |
-          sudo pg_ctlcluster 17 main start
+          # The runner image ships createcluster.conf with create_main_cluster=false
+          # and runs its own cluster on 5432 — stop it so 17-main owns the default
+          # port the suites' `psql -d postgres` lands on.
+          sudo systemctl stop 'postgresql*' 2>/dev/null || true
+          sudo pg_createcluster 17 main --start 2>/dev/null || sudo pg_ctlcluster 17 main start
+          pg_lsclusters
           sudo -u postgres createuser -s "$USER"
           psql -d postgres -c "select version();"
+          [ "$(psql -At -d postgres -c 'show server_version_num')" = "170000" ] \
+            || { echo "default port is not answering as PG 17"; exit 1; }
 
       - name: Install the shared library where the suites LOAD it from
         run: |
