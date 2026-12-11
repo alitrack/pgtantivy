@@ -84,22 +84,19 @@ unsafe extern "C-unwind" fn amcostestimate(
 /// silently returned 0 rows (measured on the 100k bench).
 #[pg_extern]
 fn pgtantivy_match(left: String, right: String) -> bool {
-    // AND of whitespace-separated terms on NFC forms — mirrors the index's
-    // QueryParser `set_conjunction_by_default()` (conjunction = AND) so the
-    // seqscan fallback returns the same row set as the bitmap path (unranked).
-    let l = crate::nfc(&left);
-    let r = crate::nfc(&right);
-    let mut any = false;
-    for t in r.split_whitespace() {
-        if t.is_empty() {
-            continue;
-        }
-        any = true;
-        if !l.contains(t) {
-            return false;
-        }
-    }
-    any
+    // The heap recheck for `@@@` (see amgetbitmap): a row passes if *any*
+    // tokenization the index might have used is fully present in its NFC +
+    // lowercased text. Each strategy in `match_token_sets` is implied by a hit
+    // under one of the analyzers in `crate::analyzer`, so this can never drop a
+    // row the index legitimately returned — while a recycled ctid whose row
+    // holds unrelated text fails all of them.
+    let l = crate::nfc(&left).to_lowercase();
+    let sets = crate::match_token_sets(&crate::nfc(&right));
+    // Any one tokenization strategy that the index could have used. Each is
+    // implied by a hit under that analyzer; an unrelated row fails all of them.
+    sets.iter().any(|tokens| {
+        !tokens.is_empty() && tokens.iter().all(|t| l.contains(&t.to_lowercase()))
+    })
 }
 
 #[pg_extern(sql = "
@@ -732,7 +729,9 @@ unsafe extern "C-unwind" fn amrescan(
     // so nothing is fetched or capped here.
     let query = query_from_scankeys(scan).unwrap_or_default();
     sd.opaque = Box::into_raw(Box::new(AmScanState { relname, query })) as *mut _;
-    sd.xs_recheck = false;
+    // `xs_recheck` only matters to `amgettuple`; the bitmap path decides per
+    // batch in `tbm_add_tuples` (see amgetbitmap). Keep both in step anyway.
+    sd.xs_recheck = crate::recheck_enabled();
 }
 
 unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
@@ -793,13 +792,23 @@ unsafe extern "C-unwind" fn amgetbitmap(scan: pg_sys::IndexScanDesc, tbm: *mut p
             ip_posid: (ctid & 0xffff) as u16,
         });
         if tids.len() == CHUNK {
-            pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), tids.len() as i32, false);
+            pg_sys::tbm_add_tuples(
+                tbm,
+                tids.as_mut_ptr(),
+                tids.len() as i32,
+                crate::recheck_enabled(),
+            );
             total += tids.len() as i64;
             tids.clear();
         }
     }
     if !tids.is_empty() {
-        pg_sys::tbm_add_tuples(tbm, tids.as_mut_ptr(), tids.len() as i32, false);
+        pg_sys::tbm_add_tuples(
+            tbm,
+            tids.as_mut_ptr(),
+            tids.len() as i32,
+            crate::recheck_enabled(),
+        );
         total += tids.len() as i64;
     }
     total

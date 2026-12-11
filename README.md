@@ -191,6 +191,8 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 - Manual + automatic segment merging (`pgtantivy.merge_threshold`, default 8, 0=off)
 - Two caps that fail loudly instead of silently: `pgtantivy.max_scan_rows` (a
   `@@@` scan) and `pgtantivy.max_pending_rows` (one transaction's write buffer)
+- `pgtantivy.recheck` (default on): re-test `@@@` on the heap row so a stale
+  document can only cost a hit, never return a row that never had the term
 - Trigger-based live sync + incremental writes, persistence, snippets, GUCs
 
 > **Index freshness — how DML reaches the sidecar.**
@@ -215,9 +217,18 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 >   crash can leave documents for a transaction the heap rolled back. `@@@`
 >   filters them at heap fetch, but a recycled TID could turn one into a wrong
 >   row — `REINDEX` after recovery is the contract (unchanged).
-> - **TID reuse.** `xs_recheck = false`, so a stale document whose TID slot was
->   reused can match a row that never contained the term. VACUUM now removes
->   dead ctids, which shrinks that window without closing it.
+> - **Stale documents are filtered, not returned.** Documents are keyed by ctid,
+>   so one can outlive its row (crash between the sidecar commit and the WAL
+>   commit; a multi-index transaction that failed on a later group). `@@@`'s
+>   recheck re-tests the qual on the heap tuple, so such a document becomes a
+>   *miss* rather than a row that never contained the term. That flag is passed
+>   per bitmap batch to `tbm_add_tuples(..., recheck)` — `xs_recheck` by itself
+>   is ignored on the bitmap path. The recheck accepts a row if *any* of the
+>   tokenizations the index might have used matches (whitespace chunks, jieba
+>   tokens, alphanumeric runs), so a `language='simple'` index is not
+>   false-killed by cjk tokenization. `pgtantivy.recheck` (default **on**) can
+>   be turned off for huge scans: measured on 10,000 matching rows out of
+>   50,000, 9.6–10.4 ms with it and 3.4–3.8 ms without (~0.6 µs/row).
 > - **Partial commit across indexes.** The flush commits one sidecar per index
 >   in turn. If a transaction writes two pgtantivy-indexed tables and a later
 >   group fails, the earlier sidecar is already committed and cannot be rolled

@@ -45,6 +45,13 @@ static MERGE_THRESHOLD_GUC: GucSetting<i32> = GucSetting::<i32>::new(8);
 // dropping rows from the result.
 static MAX_SCAN_ROWS_GUC: GucSetting<i32> = GucSetting::<i32>::new(0);
 
+// GUC pgtantivy.recheck: ask the executor to re-test the qual on the heap row
+// before returning it. The index keys documents by ctid, so a recycled ctid can
+// otherwise match a row that never contained the term (wrong row, not just a
+// stale one). Recheck costs one substring test per candidate row; it is on by
+// default because a wrong row is worse than a slow query.
+static RECHECK_GUC: GucSetting<bool> = GucSetting::<bool>::new(true);
+
 // GUC pgtantivy.max_pending_rows: how many rows one transaction may buffer
 // before the flush at commit. The buffer holds each row's text, so a huge
 // single transaction would otherwise grow without bound. Exceeding the cap
@@ -82,6 +89,14 @@ pub unsafe extern "C-unwind" fn _PG_init() {
         &MERGE_THRESHOLD_GUC,
         0,
         1024,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pgtantivy.recheck",
+        c"Re-test @@@ on the heap row after the index lookup",
+        c"The AM keys documents by ctid; a recycled ctid can make a stale document match a row that never contained the term. With this on (default) the executor re-tests the qual on the heap tuple, which costs one substring test per candidate row and turns a possible wrong row into a miss.",
+        &RECHECK_GUC,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -226,6 +241,82 @@ fn jieba_shared() -> &'static jieba_rs::Jieba {
 
 const JIEBA_TOKENIZER: &str = "pgt_jieba";
 
+/// Should a `@@@` scan ask the executor to re-test the qual on the heap row?
+pub(crate) fn recheck_enabled() -> bool {
+    RECHECK_GUC.get()
+}
+
+/// The token sets a `@@@` heap recheck should test, one set per analyzer the
+/// index might have been built with.
+///
+/// The operator function has no access to the index (it is also the seqscan
+/// fallback), so it cannot know whether the sidecar used jieba or the simple
+/// tokenizer. It therefore accepts a row if **any** of these strategies is
+/// satisfied — each one is implied by a match under one of those analyzers, so
+/// this can never drop a row the index legitimately returned:
+///
+/// * whitespace chunks  — what the cjk tokenizer's query parser sees for spaced input
+/// * jieba tokens       — the cjk analyzer (search mode, then lowercase)
+/// * alphanumeric runs  — what the simple tokenizer yields ("a.b" -> "a", "b")
+///
+/// A recycled ctid whose row holds unrelated text fails all three, which is
+/// what the recheck is for. Memoized for one query string: the recheck runs
+/// once per candidate row, and re-running jieba for each would dominate.
+pub(crate) fn match_token_sets(query: &str) -> Vec<Vec<String>> {
+    use std::cell::RefCell;
+    // Alias: `Vec<Vec<String>>` inside thread_local! confuses the macro's
+    // parser (the closing `>>` reads as a shift).
+    type Sets = Vec<Vec<String>>;
+    thread_local! {
+        static LAST: RefCell<Option<(String, Sets)>> = const { RefCell::new(None) };
+    }
+    LAST.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some((q, sets)) = cell.as_ref() {
+            if q == query {
+                return sets.clone();
+            }
+        }
+        let mut analyzer = analyzer("chinese");
+        let mut stream = analyzer.token_stream(query);
+        let mut jieba: Vec<String> = Vec::new();
+        while stream.advance() {
+            let t = stream.token().text.trim();
+            if !t.is_empty() {
+                jieba.push(t.to_string());
+            }
+        }
+        let chunks: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_string)
+            .filter(|t| !t.is_empty())
+            .collect();
+        // `is_alphanumeric` keeps CJK runs together while splitting on the
+        // punctuation the simple tokenizer treats as a separator.
+        let mut runs: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in query.chars() {
+            if ch.is_alphanumeric() {
+                cur.push(ch);
+            } else if !cur.is_empty() {
+                runs.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            runs.push(cur);
+        }
+        let sets = vec![chunks, jieba, runs];
+        *cell = Some((query.to_string(), sets.clone()));
+        sets
+    })
+}
+
+/// The analyzers an index can be built with.
+///
+/// ⛔ `match_token_sets` mirrors exactly these two (jieba tokens for cjk,
+/// alphanumeric runs for simple). If a *stemming* or normalizing filter is ever
+/// added here, it must be mirrored there too — otherwise the `@@@` heap
+/// recheck stops being implied by an index hit and silently drops rows.
 fn analyzer(lang: &str) -> TextAnalyzer {
     if lang == "chinese" || lang == "zh" {
         TextAnalyzer::builder(JiebaTokenizer)
