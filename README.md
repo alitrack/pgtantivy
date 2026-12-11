@@ -292,12 +292,20 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 >   false-killed by cjk tokenization. `pgtantivy.recheck` (default **on**) can
 >   be turned off for huge scans: measured on 10,000 matching rows out of
 >   50,000, 9.6–10.4 ms with it and 3.4–3.8 ms without (~0.6 µs/row).
-> - **Partial commit across indexes.** The flush commits one sidecar per index
->   in turn. If a transaction writes two pgtantivy-indexed tables and a later
->   group fails, the earlier sidecar is already committed and cannot be rolled
->   back — the transaction aborts, the heap is clean, and the earlier index
->   keeps documents whose ctids are dead (hidden by the heap fetch until REINDEX
->   or TID reuse). Rebuild after a failed bulk load.
+> - **Partial commit across indexes.** The PRE_COMMIT flush runs in three
+>   phases: it resolves every index and opens every writer *first*, then
+>   applies all buffered documents to their writers, and only then commits
+>   one sidecar per index. Every failure up to and including the staging
+>   pass aborts the transaction with zero durable changes — no sidecar
+>   advanced, the heap rolls back, nothing to clean up
+>   (`tests/multi_index_flush_e2e.sql` asserts this with the
+>   `pgtantivy.debug_fail_flush_on` test hook, including that a failed flush
+>   releases the writers' directory locks). The remaining window is a
+>   failure *during the commit pass itself* (I/O error or crash between two
+>   sidecar commits): the pass stops at the first failure, the transaction
+>   aborts, and an already-committed sidecar keeps documents whose ctids
+>   are dead — hidden by the @@@ heap re-check, visible to
+>   `pgtantivy_drift_check`, cleaned by REINDEX.
 > - **Per-transaction memory.** The queue holds every queued row's text until
 >   commit, so a huge single transaction would hold all of it in memory.
 >   `pgtantivy.max_pending_rows` (default 500,000, `0` = unlimited) turns that

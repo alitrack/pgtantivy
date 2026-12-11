@@ -1,0 +1,27 @@
+{
+  "allowed_errors": [
+    "psql:multi_index_flush_e2e:76: pgtantivy: debug_fail_flush_on = 'mi_b_fts': simulated staging failure before any sidecar commit",
+    "psql:multi_index_flush_e2e:90: pgtantivy: debug_fail_flush_on = 'mi_a_fts': simulated staging failure before any sidecar commit"
+  ],
+  "pairs": {
+    "a_after_110": "110",
+    "a_built_100": "100",
+    "a_docs_100": "100",
+    "a_docs_110": "110",
+    "a_docs_after_fail2_110": "110",
+    "a_docs_after_fail_110": "110",
+    "a_docs_recovered_113": "113",
+    "a_heap_after_fail_110": "110",
+    "a_match_after_fail_110": "110",
+    "a_recovered_113": "113",
+    "b_after_110": "110",
+    "b_built_100": "100",
+    "b_docs_100": "100",
+    "b_docs_110": "110",
+    "b_docs_after_fail2_110": "110",
+    "b_docs_after_fail_110": "110",
+    "b_docs_recovered_113": "113",
+    "b_match_after_fail_110": "110",
+    "b_recovered_113": "113"
+  }
+}

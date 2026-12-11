@@ -59,6 +59,14 @@ static RECHECK_GUC: GucSetting<bool> = GucSetting::<bool>::new(true);
 // row is exactly the failure this AM exists to prevent. 0 = unlimited.
 static MAX_PENDING_ROWS_GUC: GucSetting<i32> = GucSetting::<i32>::new(500_000);
 
+// GUC pgtantivy.debug_fail_flush_on: test hook for flush atomicity. Set to an
+// index name to make the next PRE_COMMIT flush fail while *staging* that
+// index — after its documents are applied but before any sidecar commit, so
+// the transaction must abort with zero durable changes. Leave NULL outside
+// tests; it only ever fails the setting transaction's own flush.
+static DEBUG_FAIL_FLUSH_ON_GUC: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(None);
+
 /// Current cap for a single `@@@` scan; 0 means unlimited.
 pub fn max_scan_rows() -> i32 {
     MAX_SCAN_ROWS_GUC.get()
@@ -117,6 +125,14 @@ pub unsafe extern "C-unwind" fn _PG_init() {
         &MAX_SCAN_ROWS_GUC,
         0,
         i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"pgtantivy.debug_fail_flush_on",
+        c"Simulate a flush failure for one index (test hook)",
+        c"Set to an index name to make the next PRE_COMMIT flush fail while staging that index — before any sidecar commit, so the transaction aborts with zero durable changes. For testing multi-index flush atomicity; leave NULL in production.",
+        &DEBUG_FAIL_FLUSH_ON_GUC,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -1468,6 +1484,13 @@ pub(crate) fn queue_am_insert(relname: &str, ctid: u64, id: Option<i64>, text: &
     check_pending_cap(len);
 }
 
+/// Test hook: the index the next flush must fail in staging (see the GUC).
+fn debug_fail_flush_on() -> Option<String> {
+    DEBUG_FAIL_FLUSH_ON_GUC
+        .get()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
 /// Flush all buffered ops: called exactly once per transaction at PRE_COMMIT.
 fn flush_pending() {
     disarm_xact_callbacks();
@@ -1490,18 +1513,42 @@ fn flush_pending() {
             .or_default()
             .push(op);
     }
-    // AM groups set this; it aborts the commit instead of warning.
+
+    // One group staged for the flush. The writer stays alive (and holds its
+    // sidecar's directory lock) from pre-flight until its commit pass runs.
+    struct Staged {
+        name: String,
+        idx: std::sync::Arc<PgIndex>,
+        am: bool,
+        ctid_field: Option<tantivy::schema::Field>,
+        writer: tantivy::IndexWriter<tantivy::TantivyDocument>,
+        ops: Vec<PendingOp>,
+    }
+
+    // AM groups set `hard`; it aborts the commit instead of warning.
     let mut hard: Option<String> = None;
+
+    // ── Phase 0 — pre-flight, zero durable side effects. Resolve EVERY group
+    // and open EVERY writer before applying a single document. The common
+    // failure causes (index not loaded, writer cannot open, missing ctid
+    // field) used to be discovered one group at a time — after the earlier
+    // groups' sidecars had already committed (the multi-index partial-commit
+    // window). Trigger groups keep their warn-and-skip semantics.
+    let mut staged: Vec<Staged> = Vec::new();
     for (name, group) in by_index {
-        let am_group = group.iter().any(PendingOp::is_am);
+        if hard.is_some() {
+            break;
+        }
+        let am = group.iter().any(PendingOp::is_am);
         let idx = match registry().lock().ok().and_then(|r| r.get(&name).cloned()) {
             Some(i) => i,
             None => {
-                if am_group {
+                if am {
                     hard = Some(format!(
                         "index '{name}' is not loaded; refusing to commit a row its \
                          sidecar cannot see (pgtantivy_load('{name}'))"
                     ));
+                    break;
                 }
                 warning!(
                     "pgtantivy sync: index '{name}' not loaded; {} op(s) skipped",
@@ -1510,70 +1557,144 @@ fn flush_pending() {
                 continue;
             }
         };
-        let mut writer = match idx
+        let ctid_field = idx.index.schema().get_field("ctid").ok();
+        if am && ctid_field.is_none() {
+            hard = Some(format!("index '{name}' has no ctid field"));
+            break;
+        }
+        let writer = match idx
             .index
             .writer::<tantivy::TantivyDocument>(32 * 1024 * 1024)
         {
             Ok(w) => w,
             Err(e) => {
-                if am_group {
+                if am {
                     hard = Some(format!("writer for '{name}' failed: {e}"));
+                    break;
                 }
                 warning!("pgtantivy sync: writer for '{name}' failed: {e}");
                 continue;
             }
         };
-        let ctid_field = idx.index.schema().get_field("ctid").ok();
-        for op in &group {
+        staged.push(Staged {
+            name,
+            idx,
+            am,
+            ctid_field,
+            writer,
+            ops: group,
+        });
+    }
+    if let Some(msg) = hard {
+        // Drop every writer (releasing each sidecar's directory lock) BEFORE
+        // `error!`: it longjmps, and Rust destructors do not run across it —
+        // a leaked writer would hold the lock for the rest of this backend.
+        drop(staged);
+        error!("pgtantivy: {msg}");
+    }
+
+    // ── Phase 1 — staging, still zero durable side effects. Apply every
+    // buffered op to its writer. Nothing is referenced by any sidecar's
+    // meta.json yet, so a failure here aborts the transaction with every
+    // sidecar exactly as it was: the heap rolls back, nothing to clean up.
+    // (The old loop committed a group whose add_document had failed and only
+    // then errored — a half-applied sidecar plus the same abort.)
+    for s in &mut staged {
+        for op in &s.ops {
             match op {
                 PendingOp::Upsert { id, text, .. } => {
-                    let _ = writer.delete_term(tantivy::Term::from_field_i64(idx.id, *id));
+                    let _ = s
+                        .writer
+                        .delete_term(tantivy::Term::from_field_i64(s.idx.id, *id));
                     let text_nfc = nfc(text);
-                    let _ = writer.add_document(doc!(
-                        idx.id => *id,
-                        idx.body => text_nfc.as_str()
+                    let _ = s.writer.add_document(doc!(
+                        s.idx.id => *id,
+                        s.idx.body => text_nfc.as_str()
                     ));
                 }
                 PendingOp::Delete { id, .. } => {
-                    let _ = writer.delete_term(tantivy::Term::from_field_i64(idx.id, *id));
+                    let _ = s
+                        .writer
+                        .delete_term(tantivy::Term::from_field_i64(s.idx.id, *id));
                 }
                 PendingOp::CtidUpsert {
                     ctid, id, text, ..
                 } => {
-                    let Some(cf) = ctid_field else {
-                        hard = Some(format!("index '{name}' has no ctid field"));
-                        continue;
-                    };
+                    let cf = s
+                        .ctid_field
+                        .expect("phase 0 verified the ctid field for AM groups");
                     // Identity is the ctid, so a repeated (ctid) in one
                     // transaction replaces rather than duplicates.
-                    let _ = writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
+                    let _ = s.writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
                     let mut d = tantivy::TantivyDocument::new();
                     d.add_u64(cf, *ctid);
                     if let Some(v) = id {
-                        d.add_i64(idx.id, *v);
+                        d.add_i64(s.idx.id, *v);
                     }
-                    d.add_text(idx.body, &nfc(text));
-                    if let Err(e) = writer.add_document(d) {
-                        hard = Some(format!("add_document for '{name}' failed: {e}"));
+                    d.add_text(s.idx.body, &nfc(text));
+                    if let Err(e) = s.writer.add_document(d) {
+                        hard = Some(format!("add_document for '{}' failed: {e}", s.name));
+                        break;
                     }
                 }
             }
+            if hard.is_some() {
+                break;
+            }
         }
-        if let Err(e) = writer.commit() {
-            if am_group {
-                hard = Some(format!("commit for '{name}' failed: {e}"));
+        if hard.is_some() {
+            break;
+        }
+        // Test hook (pgtantivy.debug_fail_flush_on): fail *this* group after
+        // its documents are staged but before anything commits — the exact
+        // point whose atomicity the multi-index suite asserts.
+        if let Some(target) = debug_fail_flush_on() {
+            if target == s.name {
+                hard = Some(format!(
+                    "debug_fail_flush_on = '{target}': simulated staging failure \
+                     before any sidecar commit"
+                ));
+                break;
+            }
+        }
+    }
+    if let Some(msg) = hard {
+        drop(staged);
+        error!("pgtantivy: {msg}");
+    }
+
+    // ── Phase 2 — the commit pass. Only now does anything become durable.
+    // A failure stops the pass immediately (the old loop recorded the error
+    // and kept committing the remaining groups first); the transaction then
+    // aborts, the heap rolls back, and a sidecar already committed keeps
+    // documents whose ctids are dead — hidden by the @@@ heap re-check,
+    // visible to pgtantivy_drift_check, cleaned by REINDEX. That commit-pass
+    // window is the documented residual; everything before it is
+    // failure-atomic.
+    for mut s in staged {
+        let am = s.am;
+        let name = s.name.clone();
+        if let Err(e) = s.writer.commit() {
+            if am {
+                hard = Some(format!(
+                    "commit for '{name}' failed: {e}; sidecars already committed in \
+                     this transaction are ahead of the rolled-back heap — run \
+                     pgtantivy_drift_check and REINDEX the drifted indexes"
+                ));
+                break;
             }
             warning!("pgtantivy sync: commit for '{name}' failed: {e}");
             continue;
         }
-        drop(writer);
-        let _ = idx.reader.reload();
-        refresh_anchor(&idx, &name);
-        maybe_auto_merge(&idx, &name);
+        // Release the directory lock before the post-commit work.
+        drop(s.writer);
+        let _ = s.idx.reader.reload();
+        refresh_anchor(&s.idx, &name);
+        maybe_auto_merge(&s.idx, &name);
     }
     if let Some(msg) = hard {
-        // A committed heap row with no index entry would be invisible to
-        // every later @@@ scan, so fail the transaction rather than warn.
+        // `staged` was consumed by the loop above; its iterator has already
+        // dropped every remaining writer, so the longjmp leaks no locks.
         error!("pgtantivy: {msg}");
     }
 }

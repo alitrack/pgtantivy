@@ -27,6 +27,7 @@ SUITES = [
     "pending_cap_e2e",
     "recheck_e2e",
     "vacuum_stats_e2e",
+    "multi_index_flush_e2e",
 ]
 ERROR_RE = re.compile(r"错误|^ERROR:|^psql:.*错误|^psql:.*ERROR")
 # The severity word is localized by the *server's* lc_messages, which CI and a
