@@ -311,7 +311,11 @@ One MIT extension + pgvector = Elasticsearch-style hybrid search without leaving
 >   `pgtantivy.max_pending_rows` (default 500,000, `0` = unlimited) turns that
 >   into an explicit `ERROR` — never a silent drop — and the aborted
 >   transaction leaves neither heap rows nor documents. Commit in batches, raise
->   the GUC, or build the index after the load.
+>   the GUC, or build the index after the load. The failure-atomic flush also
+>   keeps every written index's writer open for the duration of the commit
+>   pass (a 32 MB arena budget each, plus the sidecar's directory lock) — the
+>   memory/lock footprint of a multi-index transaction scales with the number
+>   of distinct indexes it touches.
 >
 > | You want | Use |
 > |---|---|

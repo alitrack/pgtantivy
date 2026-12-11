@@ -1620,9 +1620,14 @@ fn flush_pending() {
                 PendingOp::CtidUpsert {
                     ctid, id, text, ..
                 } => {
-                    let cf = s
-                        .ctid_field
-                        .expect("phase 0 verified the ctid field for AM groups");
+                    let Some(cf) = s.ctid_field else {
+                        // Unreachable in practice (a CtidUpsert makes the group
+                        // AM, and phase 0 verified the ctid field for those),
+                        // but a panic here would longjmp with writers open —
+                        // treat it like any other staging failure instead.
+                        hard = Some(format!("index '{}' has no ctid field", s.name));
+                        break;
+                    };
                     // Identity is the ctid, so a repeated (ctid) in one
                     // transaction replaces rather than duplicates.
                     let _ = s.writer.delete_term(tantivy::Term::from_field_u64(cf, *ctid));
@@ -1664,13 +1669,20 @@ fn flush_pending() {
     }
 
     // ── Phase 2 — the commit pass. Only now does anything become durable.
-    // A failure stops the pass immediately (the old loop recorded the error
+    // The pass stops at the first AM failure (the old loop recorded the error
     // and kept committing the remaining groups first); the transaction then
     // aborts, the heap rolls back, and a sidecar already committed keeps
     // documents whose ctids are dead — hidden by the @@@ heap re-check,
     // visible to pgtantivy_drift_check, cleaned by REINDEX. That commit-pass
     // window is the documented residual; everything before it is
     // failure-atomic.
+    //
+    // The loop below ONLY commits. The post-commit work (reader reload,
+    // anchor refresh, auto-merge) runs in a second pass, after `staged` is
+    // fully consumed: that work can panic (merge_all opens its own writer),
+    // and a panic longjmps — with the post-commit split, no writer of a
+    // remaining group can be alive when it does.
+    let mut committed: Vec<(std::sync::Arc<PgIndex>, String)> = Vec::new();
     for mut s in staged {
         let am = s.am;
         let name = s.name.clone();
@@ -1686,11 +1698,15 @@ fn flush_pending() {
             warning!("pgtantivy sync: commit for '{name}' failed: {e}");
             continue;
         }
-        // Release the directory lock before the post-commit work.
+        // Release the directory lock before staging the post-commit work.
         drop(s.writer);
-        let _ = s.idx.reader.reload();
-        refresh_anchor(&s.idx, &name);
-        maybe_auto_merge(&s.idx, &name);
+        committed.push((s.idx, s.name));
+    }
+    // `staged` is consumed: no writer is alive past this line.
+    for (idx, name) in &committed {
+        let _ = idx.reader.reload();
+        refresh_anchor(idx, name);
+        maybe_auto_merge(idx, name);
     }
     if let Some(msg) = hard {
         // `staged` was consumed by the loop above; its iterator has already
