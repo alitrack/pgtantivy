@@ -43,7 +43,8 @@ jobs:
           pg_lsclusters
           sudo -u postgres createuser -s "$USER"
           psql -d postgres -c "select version();"
-          [ "$(psql -At -d postgres -c 'show server_version_num')" = "170000" ] \
+          # server_version_num carries the minor (170012 = 17.12), so match the major
+          psql -At -d postgres -c 'show server_version_num' | grep -q '^17' \
             || { echo "default port is not answering as PG 17"; exit 1; }
 
       - name: Install the shared library where the suites LOAD it from
